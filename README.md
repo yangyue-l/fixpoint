@@ -18,6 +18,9 @@
 | 一次跑一分钟，用户等不了 | 提交即返回 202，执行过程通过 SSE 实时推送 |
 | 多实例部署时 SSE 收不到事件 | 事件总线走 Redis Pub/Sub，任务跑在 A 实例、SSE 连 B 实例也能看到 |
 | 同一仓库被并发改写 | 仓库级 Redis 分布式锁串行化，带自动续约 |
+| 进程重启把在跑的任务弄丢 | 任务派发走 RabbitMQ，未 ack 的消息重投给别的实例 |
+| HTTP 层被重 CPU 的编译拖累 | 执行层拆成独立的 `cmd/worker`，按 CPU 单独扩容 |
+
 
 ---
 
@@ -32,39 +35,43 @@ flowchart TB
         C4["CLI: cr fix"]
     end
 
-    subgraph instA["实例 A · gin"]
-        A1["createTask<br/>202 Accepted"] --> A2["runTask（goroutine）"]
-        A2 --> A3["仓库锁<br/>SET NX PX + 看门狗"]
-        A3 --> A4["agent 内核<br/>eino ADK"]
-        A4 --> A5["verify<br/>build → vet → test"]
-        A2 --> A6["broker.Publish"]
+    subgraph apiA["API 实例 A · gin（WORKER=false，无状态）"]
+        A1["createTask<br/>落库 + 投递<br/>202 Accepted"] --> A2["queue.Publish"]
+        A3["streamEvents<br/>SSE"] --> A4["broker.Subscribe"]
     end
 
-    subgraph instB["实例 B · gin"]
-        B1["streamEvents<br/>SSE"] --> B2["broker.Subscribe"]
+    subgraph workerW["Worker 实例 W · 纯执行"]
+        W1["queue.Consume<br/>prefetch=2"] --> W2["runner.Handle"]
+        W2 --> W3["仓库锁<br/>SET NX PX + 看门狗"]
+        W3 --> W4["agent 内核<br/>eino ADK"]
+        W4 --> W5["verify<br/>build → vet → test"]
+        W4 --> W6["broker.Publish"]
     end
 
     subgraph mw["中间件（Docker）"]
+        MQ["RabbitMQ<br/>quorum 队列 + 死信"]
         R["Redis 7<br/>Pub/Sub · 分布式锁"]
         M["MySQL 8.4<br/>task / task_step"]
     end
 
     subgraph iso["任务隔离"]
-        W["git worktree<br/>detached HEAD"]
+        WT["git worktree<br/>detached HEAD"]
     end
 
     C1 --> A1
-    C2 --> B1
-    C3 -.复用内核.-> A4
-    C4 -.复用内核.-> A4
-    A6 --> R
-    R --> B2
-    B2 --> C2
-    A2 --> M
-    B1 --> M
-    A3 --> R
-    A4 --> W
-    A4 --> A5
+    C2 --> A3
+    C3 -.复用内核.-> W4
+    C4 -.复用内核.-> W4
+    A2 --> MQ
+    MQ --> W1
+    W6 --> R
+    R --> A4
+    A4 --> C2
+    A1 --> M
+    A3 --> M
+    W3 --> R
+    W4 --> WT
+    W4 --> W5
 ```
 
 一次修复的时序：
@@ -73,32 +80,41 @@ flowchart TB
 sequenceDiagram
     autonumber
     participant U as 客户端
-    participant S as 实例 A
+    participant S as API 实例 A
+    participant Q as RabbitMQ
+    participant W as Worker
     participant R as Redis
     participant G as Agent（eino ADK）
-    participant W as worktree
     participant V as verify
 
     U->>S: POST /api/v1/tasks {repo, problem}
     S->>S: 落库 status=pending
+    S->>Q: Publish 任务消息（持久化）
     S-->>U: 202 {id, events 地址}
-    S->>R: SET NX PX 仓库锁
-    Note over S: 抢不到锁就在 REPO_LOCK_WAIT_SEC 内排队
+    Note over S,U: 提交到此结束，HTTP 层不再占用资源
+
+    Q->>W: 投递（prefetch 内的并发）
+    W->>R: SET NX PX 仓库锁
+    Note over W: 抢不到锁就在 REPO_LOCK_WAIT_SEC 内排队
 
     loop ReAct，最多 40 轮
-        G->>W: list_dir / read_file / search
-        G->>W: edit_file（拒绝 *_test.go）
-        G->>W: run_cmd（白名单 + 无 shell 元字符）
+        G->>WT: list_dir / read_file / search
+        G->>WT: edit_file（拒绝 *_test.go）
+        G->>WT: run_cmd（白名单 + 无 shell 元字符）
         G->>R: Publish 事件
         R-->>U: SSE 实时推送（可来自任意实例）
     end
 
-    S->>V: go build → vet → test
-    V-->>S: 全绿 / 失败输出（压缩后）
-    S->>S: 落库 status=succeeded|failed + diff
-    S->>R: Publish done
-    S->>R: 释放仓库锁（Lua 比较删除）
+    W->>V: go build → vet → test
+    V-->>W: 全绿 / 失败输出（压缩后）
+    W->>W: 落库 status=succeeded|failed + diff
+    W->>R: Publish done
+    W->>R: 释放仓库锁（Lua 比较删除）
+    W->>Q: ACK
+
+    Note over Q,W: Worker 中途被 kill → 消息未 ack，重投给另一个 Worker<br/>终态检查保证不会重复执行已完成的任务
 ```
+
 
 ---
 
@@ -113,10 +129,12 @@ sequenceDiagram
 | ORM | gorm v1.31.2 + driver/mysql v1.6.0 | |
 | 数据库 | MySQL 8.4 | Docker 起，`migrations/001_init.sql` 建表 |
 | 缓存/协调 | go-redis v9.24.0 | Pub/Sub 事件总线 + `SET NX PX` 分布式锁 |
+| 消息队列 | amqp091-go v1.17.0 | RabbitMQ quorum 队列 + 死信队列 + prefetch 控并发 |
 | MCP | modelcontextprotocol/go-sdk v1.8.0 | `fix_bug` / `verify_repo` 两个任务级工具 |
 | 测试 | miniredis v2.41.0 | 内存 Redis 做单测，真中间件做集成测试 |
 
-可选项（未接入）：Milvus 用于历史修复案例召回、RabbitMQ 用于替换 goroutine 队列。
+可选项（未接入）：Milvus 用于历史修复案例召回。
+
 
 ---
 
@@ -124,10 +142,15 @@ sequenceDiagram
 
 ```
 cmd/
-  server/           HTTP 服务入口（gin，多实例）
+  server/           HTTP 服务入口（gin，可只接 HTTP 也可兼做 worker）
+  worker/           纯执行层入口（只消费队列，不接 HTTP）
   cr/               CLI：cr fix / cr verify
   mcp/              MCP Server（stdio）
 internal/
+  app/              组件装配（存储/Redis/队列/引擎），供两个入口复用
+  api/              gin 路由、SSE、任务投递
+  runner/           执行层：加锁 → 跑 agent → 写结果 → 推事件
+  queue/            任务队列接口 + RabbitMQ 实现 + 进程内降级
   agent/            eino ADK 组装、system prompt、Fix 闭环、OnEvent 回调
   tools/            5 个工具 + 越界防护 + 命令白名单
   verify/           build → vet → test，失败输出压缩
@@ -135,12 +158,12 @@ internal/
   store/            Store 接口 + gorm/MySQL + 内存双实现
   broker/           事件总线接口 + Redis Pub/Sub + 进程内降级
   lock/             分布式锁接口 + Redis 实现 + 进程内降级
-  api/              gin 路由、SSE、异步任务 + 并发闸门
   config/           环境变量 + .env 加载
   mcpserver/        MCP 工具实现
 migrations/         建表脚本（Docker 首启自动执行）
-docker-compose.yml  redis:7-alpine + mysql:8.4
+docker-compose.yml  redis:7-alpine + mysql:8.4 + rabbitmq:4-management
 ```
+
 
 ---
 
@@ -149,7 +172,7 @@ docker-compose.yml  redis:7-alpine + mysql:8.4
 ```bash
 # 1. 起中间件（MySQL 首启自动建表）
 docker compose up -d
-docker compose ps          # 两个都 healthy 再继续
+docker compose ps          # 三个都 healthy 再继续
 
 # 2. 配置凭据（密钥只放 .env，已在 .gitignore）
 cat > .env <<'EOF'
@@ -158,28 +181,40 @@ OPENAI_API_KEY=你的密钥
 OPENAI_MODEL=deepseek-v4.1-flash
 REDIS_ADDR=127.0.0.1:6379
 MYSQL_DSN=root:codebug123@tcp(127.0.0.1:3306)/codebug?charset=utf8mb4&parseTime=true&loc=Local
+RABBITMQ_URL=amqp://codebug:codebug123@127.0.0.1:5672/
 EOF
 
 # 3. 构建
 go build -o bin/server.exe ./cmd/server
+go build -o bin/worker.exe ./cmd/worker
 go build -o bin/cr.exe     ./cmd/cr
 
 # 4. 跑起来
-./bin/server.exe                                  # :8787
+./bin/server.exe                                  # :8787，默认同进程也消费队列
 ./bin/cr.exe fix -repo D:/tmp/fixture -problem "..."   # 或直接用 CLI
 ```
 
-**不配中间件也能跑**：没有 `MYSQL_DSN` 用内存存储，没有 `REDIS_ADDR` 用进程内总线与锁，只是不能多实例。降级会打日志，不会静默。
+**不配中间件也能跑**：没有 `MYSQL_DSN` 用内存存储，没有 `REDIS_ADDR` 用进程内总线与锁，
+没有 `RABBITMQ_URL` 用进程内队列，只是不能多实例、重启会丢任务。降级会打日志，不会静默。
 
-多实例：
+### 拆开 API 与 Worker
 
 ```bash
-HTTP_ADDR=:8787 INSTANCE_ID=A ./bin/server.exe
-HTTP_ADDR=:8789 INSTANCE_ID=B ./bin/server.exe
-curl localhost:8787/healthz   # {"bus":"redis","lock":"redis","instance":"A",...}
+# 纯 API 实例：只接 HTTP，不跑 agent
+HTTP_ADDR=:8787 INSTANCE_ID=A WORKER=false ./bin/server.exe
+
+# 执行层：可以起多个，按 CPU 横向扩
+INSTANCE_ID=W1 ./bin/worker.exe
+INSTANCE_ID=W2 ./bin/worker.exe
+
+curl localhost:8787/healthz
+# {"bus":"redis","lock":"redis","queue":"rabbitmq","worker":false,...}
 ```
 
-`/healthz` 直接暴露 `bus` / `lock` 模式 —— 哪个实例漏配了 Redis，一眼就能看出来。
+任务提交到哪个 API 实例、最终被哪个 worker 执行，由 RabbitMQ 决定；
+SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能看到进度。
+`/healthz` 直接暴露 `bus` / `lock` / `queue` 模式 —— 哪个实例漏配了中间件，一眼就能看出来。
+
 
 ---
 
@@ -199,9 +234,13 @@ curl localhost:8787/healthz   # {"bus":"redis","lock":"redis","instance":"A",...
 | `MYSQL_DSN` | 空 | 为空则用内存存储 |
 | `REDIS_ADDR` | 空 | 为空则总线与锁退化为进程内 |
 | `REDIS_PASSWORD` / `REDIS_DB` / `REDIS_PREFIX` | 空 / `0` / `codebug` | 共用同一 Redis 时靠 prefix 隔离 |
+| `RABBITMQ_URL` | 空 | 为空则任务队列退化为进程内（重启丢任务） |
+| `QUEUE_NAME` | `codebug.tasks` | 主队列名；死信队列自动为 `<队列名>.dlq` |
+| `WORKER` | `true` | 本实例是否消费队列；纯 API 实例设 `false` |
 | `REPO_LOCK_TTL_SEC` | `90` | 仓库锁过期时间，看门狗按 TTL/3 续约 |
 | `REPO_LOCK_WAIT_SEC` | `180` | 抢不到锁最多排队多久，超时任务失败 |
 | `SSE_POLL_SEC` | `10` | SSE 定时回查状态的间隔（Pub/Sub 无历史，需要兜底） |
+
 
 ---
 
@@ -209,7 +248,7 @@ curl localhost:8787/healthz   # {"bus":"redis","lock":"redis","instance":"A",...
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/api/v1/tasks` | 提交修复任务，返回 202 与 SSE 地址 |
+| `POST` | `/api/v1/tasks` | 提交修复任务：落库 + 投递队列，返回 202 与 SSE 地址 |
 | `GET` | `/api/v1/tasks` | 任务列表（最近 50 条） |
 | `GET` | `/api/v1/tasks/:id` | 任务详情（含 diff、summary、耗时） |
 | `GET` | `/api/v1/tasks/:id/steps` | 执行步骤（审计用） |
@@ -307,11 +346,24 @@ prompt 里写「不要改测试」是建议，工具层直接拒绝写 `*_test.g
 **9. 丢实时事件可以接受，阻塞 agent 不可以。**
 订阅者积压时直接丢消息 —— 少一条日志远好过整条任务卡死。客户端重连能拿到完整历史。
 
+**10. 派发走 MQ，不走 goroutine。**
+`go s.runTask(...)` 的问题不是并发，是**协程随进程消失**：重启后任务凭空没了，用户看到永远停在 running 的进度条。消息在 broker 上持久化，消费者死掉未 ack 的消息会被重投给别的实例，这才是「重启不丢任务」的正解。
+
+**11. 队列三件套：quorum + delivery-limit + prefetch。**
+经典队列靠定期刷盘，节点异常可能丢消息，所以用基于 Raft 的 quorum 队列；`x-delivery-limit=3` 让必崩的毒丸消息在三次投递后进死信，而不是把 worker 反复拖死；`prefetch` 是并发闸门的正确位置 —— 一期的进程内信号量只能约束单进程，prefetch 随实例数自然放大。
+
+**12. 幂等靠终态检查，不靠消息去重。**
+消息重投无法完全避免（ack 丢失、进程被 kill）。所以 `runner.Handle` 第一件事是查任务状态，已是终态就跳过并 ack。比起引入去重表，这个检查更简单，也更贴合「任务状态本来就存在库里」这个事实。
+
+**13. 进程退出时把任务交还队列，而不是判死。**
+优雅关闭时正在跑的任务会被中断。这时不能把任务标成 failed —— 它没做错什么。正确做法是 `Nack(requeue=true)`，让别的实例接手；即使任务其实已经跑完，重投也会被终态检查挡掉。
+
+
 ---
 
 ## 实测数据
 
-环境：Windows 11 + Docker（redis:7-alpine / mysql:8.4），模型 `deepseek-v4.1-flash`。
+环境：Windows 11 + Docker（redis:7-alpine / mysql:8.4 / rabbitmq:4-management），模型 `deepseek-v4.1-flash`。
 Fixture：`D:/tmp-codebug-fixture`，折扣边界 `>` 应为 `>=`，补丁 2 行。
 
 | 场景 | 结果 |
@@ -321,6 +373,8 @@ Fixture：`D:/tmp-codebug-fixture`，折扣边界 `>` 应为 `>=`，补丁 2 行
 | **跨实例 SSE**（提交给 A，SSE 连 B） | 20.8s，18 条事件（3 think / 7 tool_call / 7 tool_result），`succeeded`，6 轮 |
 | **仓库锁**（同一仓库并发提交 A、B） | B 排队 23.98s 后拿到锁；两任务串行 46.7s（并行约 22s） |
 | **看门狗续约** | TTL=1s，持有 2.5s 后锁仍在，剩余 TTL 826ms |
+| **API / Worker 拆分** | 提交给 `WORKER=false` 的实例 A，由独立 `worker.exe` 执行；A 全程零执行，SSE 仍收到 18 条事件，21.1s 完成 |
+| **Worker 中途被 kill** | 未 ack 的消息在心跳超时后重投（日志 `重投=true`），任务最终 `succeeded`、队列清空；同一条 SSE 连接跨越了崩溃与重启 |
 | `GET /api/v1/stats` | `{"total":1,"succeeded":1,"success_rate":1,"avg_steps":6,"avg_elapsed_ms":20572}` |
 
 ## 测试
@@ -334,9 +388,13 @@ go test ./internal/broker/ ./internal/lock/ -run Integration -v
 
 $env:MYSQL_DSN="root:codebug123@tcp(127.0.0.1:3306)/codebug?charset=utf8mb4&parseTime=true&loc=Local"
 go test ./internal/store/ -run MySQL -v
+
+$env:RABBITMQ_URL="amqp://codebug:codebug123@127.0.0.1:5672/"
+go test ./internal/queue/ -run Integration -v
 ```
 
-覆盖的关键行为：工具越界与命令注入拒绝、CRLF 兼容、SSE 回放/实时/回查三条路径、`done` 不重复、跨实例 Pub/Sub、锁互斥/超时/取消/防误删、看门狗续约、gorm 的 NULL 列与 `clientFoundRows` 语义、建表脚本可重放。
+覆盖的关键行为：工具越界与命令注入拒绝、CRLF 兼容、SSE 回放/实时/回查三条路径、`done` 不重复、跨实例 Pub/Sub、锁互斥/超时/取消/防误删、看门狗续约、gorm 的 NULL 列与 `clientFoundRows` 语义、建表脚本可重放、队列投递/消费/背压、**断连后消息重投**、毒丸消息进死信、终态任务的幂等跳过、投递失败落成 failed。
+
 
 ---
 
@@ -344,20 +402,23 @@ go test ./internal/store/ -run MySQL -v
 
 如实写，不包装成分布式：
 
-- **异步执行还是 goroutine + 信号量**，没有 MQ。进程重启会丢掉在跑的任务。三期换 RabbitMQ。
 - **Pub/Sub 不保存历史**，`done` 可能丢失，靠 SSE 定时回查状态兜底（默认 10s）。所以极端情况下连接关闭最多延迟一个轮询周期。
 - **实时事件在订阅者积压时会被丢弃**（刻意的取舍），客户端重连可拿全量历史，但断连期间的实时事件不会补发。
 - **锁丢失会中止任务**，但已写进 worktree 的改动不会回滚 —— worktree 会被删除，主仓库始终零污染。
+- **Worker 被 kill 会留下孤儿 worktree**。重投的任务会新建一个 worktree 正常跑完，但被杀那次留下的临时目录和 `git worktree` 注册项要手工 `git worktree prune` 清理。
+- **没有延迟重试**。任务失败直接进死信队列，不做退避重试（RabbitMQ 原生延迟需要 `delayed-message-exchange` 插件）。
+- **消息重投会让同一条 SSE 连接收到两轮事件**，`seq` 会重复。客户端按 `seq` 去重即可，服务端不做跨执行的去重。
 - **没有鉴权**。这是单机 demo，`/api/v1/*` 全部裸奔，别直接暴露到公网。
 - **没有历史案例召回**。Milvus 那一层还没做，需要先攒够成功样本。
 - **未在 Linux 上验证**。worktree、路径、命令白名单都按 Windows 调过，跨平台还需一轮适配。
 
 ## 路线图
 
-1. **RabbitMQ 异步队列** —— 替换 goroutine + 信号量，解决重启丢任务；`api.Deps` 已预留扩展位
+1. **鉴权与限流** —— API Key + 每仓库并发上限
 2. **Milvus 历史案例召回** —— 成功修复的 diff 作为案例库，新任务先召回相似案例再动手
-3. **鉴权与限流** —— API Key + 每仓库并发上限
+3. **孤儿 worktree 自动清理** —— worker 启动时 prune 掉本仓库的失效 worktree
 4. **Linux/macOS 适配** —— 路径与命令白名单的平台差异
+
 
 ---
 

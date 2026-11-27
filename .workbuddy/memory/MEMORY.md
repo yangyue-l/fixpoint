@@ -2,7 +2,7 @@
 
 模块 `github.com/liu/codebug`，Go 1.26.4，工作区 `D:/code/go_agent/code_review`。
 简历项目：gin 服务端为主体，MCP Server 与 CLI 共用同一套 agent 内核。
-技术栈：gin + eino(ADK) + gorm/MySQL + Redis；Milvus 与 RabbitMQ 为可选项（未接入）。
+技术栈：gin + eino(ADK) + gorm/MySQL + Redis + RabbitMQ；Milvus 为可选项（未接入）。
 Git 仓库已初始化（2026-11-27 首个提交 `feat: Redis 分布式锁 + Pub/Sub 替换进程内 Hub`），
 `.gitattributes` 统一 LF——避免 Windows 检出成 CRLF 后 `edit_file` 匹配失败。
 
@@ -18,24 +18,30 @@ Git 仓库已初始化（2026-11-27 首个提交 `feat: Redis 分布式锁 + Pub
    `lock.Locker`（SET NX PX + Lua 比较删除 + 看门狗续约）。没配 `REDIS_ADDR`
    自动退化为进程内实现，但**必须打日志**——静默降级会让人排查一整晚。
 8. 密钥只进 `.env`（已在 `.gitignore`），不进代码、文档、提交、日志。
+9. **任务派发只走队列**：`internal/api` 里禁止再出现 `go runTask(...)` 这类直接起协程执行；
+   执行逻辑只在 `internal/runner`，由 `queue.Queue` 驱动。
 
 ## 已完成模块
 
 ```
-cmd/{cr,mcp,server}          三个入口（都支持 .env 自动加载）
+cmd/{cr,mcp,server,worker}   四个入口（都支持 .env 自动加载）
+internal/app                 组件装配，server 与 worker 共用
 internal/agent               eino ADK 组装、prompt、Fix 闭环、OnEvent 回调
 internal/tools               5 工具(list_dir/read_file/search/edit_file/run_cmd) + guard
 internal/verify              build→vet→test，失败输出压缩
 internal/workspace           worktree 生命周期 + diff(过滤二进制)
 internal/store               接口 + gorm/MySQL + 内存双实现 + 真库集成测试
-internal/api                 gin 路由、SSE 推流、异步任务+并发闸门、仓库锁接入
+internal/runner              执行层：加锁→跑 agent→写结果→推事件（原 api.runTask）
+internal/queue               任务队列接口 + RabbitMQ + 进程内降级
+internal/api                 gin 路由、SSE 推流、任务投递（已无执行逻辑）
 internal/broker              事件总线接口 + Redis Pub/Sub + 进程内降级
 internal/lock                分布式锁接口 + Redis 实现 + 进程内降级
 internal/mcpserver           官方 MCP Go SDK v1.8.0，fix_bug/verify_repo
 migrations/001_init.sql      task / task_step
-docker-compose.yml           redis:7-alpine + mysql:8.4（migration 自动执行）
+docker-compose.yml           redis:7-alpine + mysql:8.4 + rabbitmq:4-management
 README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已知限制
 ```
+
 
 ## 存储层：已从 database/sql 迁移到 gorm（2026-11-27）
 
@@ -62,26 +68,42 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
 - **锁丢失 → 取消任务**：互斥前提没了就停手，不硬着头皮继续改文件。
 - **加锁顺序**：仓库锁 → 并发闸门 → 跑 agent。反过来会让排队任务白占 worker 槽位。
 
+## 三期 RabbitMQ 化（本轮完成）的关键设计
+
+- **API 与执行层拆开**：`api` 只落库+投递，`runner` 只消费+执行，`cmd/worker` 是纯执行入口。
+  `cmd/server` 默认也消费（`WORKER=false` 可关），单机开发不用起两个进程。
+- **并发闸门搬家**：从进程内 `chan struct{}` 信号量改成 broker 的 `prefetch`。
+  信号量只约束单进程，prefetch 随实例数自然放大。
+- **队列三件套**：quorum 队列（Raft 持久化）+ `x-delivery-limit=3`（毒丸消息三次后进死信）
+  + `prefetch`。死信队列名自动为 `<队列名>.dlq`，交换机 `<队列名>.dlx`。
+- **幂等靠终态检查**：`runner.Handle` 第一件事查任务状态，终态就跳过并 ack。
+  消息重投无法避免（ack 丢失 / 进程被 kill），去重表不如查一次库。
+- **进程退出时 `Nack(requeue=true)`**，不把任务判 failed——它没做错什么。
+  万一其实已跑完，重投会被终态检查挡掉。
+- **失败分两类**：handler 返回 error = 基础设施失败 → 进死信；
+  任务本身没修好 → 写 store，handler 返回 nil → ack。
+
 ## 待办（按简历价值排序）
 
-1. **RabbitMQ 异步队列**（未开始）：替换 goroutine+信号量，解决重启丢任务；
-   `api.Deps` 已预留扩展位。
+1. **鉴权与限流**（未开始）：现在 `/api/v1/*` 全裸奔，不能直接暴露公网。
 2. **Milvus 历史案例召回**（未开始）：三期，需先攒够成功样本。
-3. **鉴权与限流**（未开始）：现在 `/api/v1/*` 全裸奔，不能直接暴露公网。
+3. **孤儿 worktree 清理**（未开始）：worker 被 kill 会留下 worktree，
+   可在启动时对本仓库 `git worktree prune`。
 4. **Linux/macOS 适配**（未开始）：worktree、路径、命令白名单都只按 Windows 调过。
 
 ## 运行方式
 
 ```bash
-docker compose up -d          # redis + mysql（MySQL 首次启动自动建表）
-# .env 里放 OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL / REDIS_ADDR / MYSQL_DSN
+docker compose up -d          # redis + mysql + rabbitmq（MySQL 首次启动自动建表）
+# .env 里放 OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL / REDIS_ADDR / MYSQL_DSN / RABBITMQ_URL
 ./bin/cr.exe fix -repo <路径> -problem "<报错>"
-./bin/server.exe              # :8787，无 REDIS_ADDR / MYSQL_DSN 时自动降级
+./bin/server.exe              # :8787，默认同进程也消费队列
+./bin/worker.exe              # 纯执行层，可起多个
 ./bin/codebug-mcp.exe         # stdio，挂 Cursor / Claude Code
 ```
 
-多实例：`HTTP_ADDR=:8789 INSTANCE_ID=B ./bin/server.exe`。
-`GET /healthz` 直接暴露 `bus` / `lock` 模式，漏配 Redis 一眼可见。
+纯 API 实例：`HTTP_ADDR=:8787 INSTANCE_ID=A WORKER=false ./bin/server.exe`。
+`GET /healthz` 直接暴露 `bus` / `lock` / `queue` / `worker`，漏配一眼可见。
 
 集成测试（未设环境变量自动跳过，保证没装中间件的机器 `go test ./...` 也全绿）：
 
@@ -90,6 +112,8 @@ $env:REDIS_ADDR="127.0.0.1:6379"
 go test ./internal/broker/ ./internal/lock/ -run Integration -v
 $env:MYSQL_DSN="root:codebug123@tcp(127.0.0.1:3306)/codebug?charset=utf8mb4&parseTime=true&loc=Local"
 go test ./internal/store/ -run MySQL -v
+$env:RABBITMQ_URL="amqp://codebug:codebug123@127.0.0.1:5672/"
+go test ./internal/queue/ -run Integration -v
 ```
 
 store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_init.sql`——
@@ -99,7 +123,7 @@ store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_
 
 单实例：7 轮完成修复；CLI 48.1s / 63.3s，HTTP+SSE 36.6s；补丁 2 行。
 
-本轮（Docker Redis + MySQL，两实例 A:8787 / B:8789）：
+本轮（Docker Redis + MySQL + RabbitMQ）：
 
 | 场景 | 结果 |
 |---|---|
@@ -107,14 +131,19 @@ store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_
 | 仓库锁：同一仓库并发提交到 A 与 B | B 排队 23.98s 拿到锁；两任务串行 46.7s（并行会 ~22s） |
 | 看门狗续约 | TTL=1s，持有 2.5s 后锁仍被持有，剩余 TTL 826ms |
 | MySQL 真库 | task/task_step 建表成功，18 条步骤正常落库；`/stats` 返回 avg_steps=6、avg_elapsed_ms=20572 |
-
+| API/Worker 拆分 | 提交给 `WORKER=false` 的 A，由独立 `worker.exe` 执行；A 零执行，SSE 仍收 18 条事件，21.1s 完成 |
+| Worker 中途被 kill | 心跳超时后消息重投（`重投=true`），任务最终 succeeded、队列清空；同一条 SSE 跨越崩溃与重启 |
 
 Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保留 bug 供复跑）。
 
 ## 环境坑（避免重复踩）
 
 - 本机 3306/6379 原是 WSL 端口转发且 `wsl.exe` 被安全策略禁用 → **已改用 Docker**，
-  `docker-compose.yml` 一把起齐，两个镜像本地已有缓存。
+  `docker-compose.yml` 一把起齐，镜像本地都有缓存。
+- **RabbitMQ 心跳 10s 才会判定连接死亡**：kill 掉消费者后，未 ack 消息要等约 10s
+  才回到 ready。演示「重投」时别只等 3s 就下结论。
+- 被杀 worker 的仓库锁要等 TTL 过期才释放（默认 90s），重投的任务会排队。
+  演示时可临时设 `REPO_LOCK_TTL_SEC=15`，否则要等一分半。
 - DSH 沙箱曾报 `grantWrite` 失败（workspace ACL 缺 WRITE_OWNER），
   用 `diagnose-windows-sandbox-acl` 脚本修好；备份在 `D:/code/go_agent/acl-recovery/`。
 - `go mod tidy` 会因 segmentio 测试依赖报错，新增依赖请逐个 `go get <pkg>`。
@@ -125,5 +154,8 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
 
 - 实时事件在订阅者积压时会被丢弃（刻意取舍：不阻塞 agent）；客户端重连可拿全量历史。
 - Pub/Sub 不保存历史，`done` 可能丢失，靠 SSE 定时回查状态兜底（默认 10s）。
-- 异步执行仍是 goroutine + 信号量，没有 MQ，重启会丢在跑的任务。
+- Worker 被 kill 会留下孤儿 worktree（重投任务会新建一个，旧的需 `git worktree prune`）。
+- 没有延迟重试：任务失败直接进死信，不做退避（需 delayed-message-exchange 插件）。
+- 消息重投会让同一条 SSE 收到两轮事件、seq 重复，靠客户端去重。
 - 锁丢失会中止任务，但已写入 worktree 的改动不会自动回滚（worktree 会被删除，主仓库无污染）。
+
