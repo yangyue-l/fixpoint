@@ -1,0 +1,16 @@
+# 凭据与本地环境，绝不入库
+.env
+.env.local
+*.local.env
+
+# 构建产物
+bin/
+*.exe
+*.test
+*.out
+
+# 本地运行日志
+logs/
+
+# 本地临时目录（worktree 检出点）
+.codebug-worktrees/

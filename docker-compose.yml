@@ -1,0 +1,52 @@
+# codebug 本地中间件编排
+#
+# 只跑中间件，应用本体仍在宿主机上 go run / ./bin/server.exe 跑——
+# 这样改代码不用重建镜像，agent 也要用宿主机的 git / go 工具链。
+#
+#   docker compose up -d
+#   docker compose ps
+#   docker compose down          # 停掉；加 -v 连数据一起删
+#
+# MySQL 首次启动会自动执行 migrations/001_init.sql 建表。
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: codebug-redis
+    ports:
+      - "6379:6379"
+    # 事件用 Pub/Sub、锁用 SET NX PX，都不需要持久化；
+    # 但保留 AOF 便于排障时看历史命令。
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 256mb
+      --maxmemory-policy noeviction
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mysql:
+    image: mysql:8.4
+    container_name: codebug-mysql
+    ports:
+      - "3306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: codebug123
+      MYSQL_DATABASE: codebug
+      TZ: Asia/Shanghai
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pcodebug123"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+# 三期要加 RabbitMQ 时在这里追加，Bus 接口已经预留了换实现的余地。

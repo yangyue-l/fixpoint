@@ -1,0 +1,99 @@
+// Package config 汇总运行期全部可调参数。
+// 全部来自环境变量，不引入配置文件，避免一个玩具项目先长出配置解析层。
+package config
+
+import (
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// Config 是一次 agent 运行的全部外部输入。
+type Config struct {
+	BaseURL       string        // OpenAI 兼容端点
+	APIKey        string        // 模型密钥
+	Model         string        // 模型名
+	MaxIterations int           // ReAct 循环上限，防止死循环烧钱
+	LLMTimeout    time.Duration // 单次模型调用超时
+	VerifyTimeout time.Duration // 单次 go test 超时
+	HTTPAddr      string        // HTTP 服务监听地址
+	MySQLDSN      string        // 为空则自动退化为内存存储
+	MaxWorkers    int           // 同时执行的 agent 数量上限
+
+	// —— 二期：多实例相关 ——
+
+	RedisAddr     string // 为空则事件总线与锁都退化为进程内实现
+	RedisPassword string
+	RedisDB       int
+	RedisPrefix   string // key / channel 前缀，多项目共用同一 Redis 时隔离用
+	InstanceID    string // 实例标识，多实例排障时能看出事件是哪个实例发的
+
+	RepoLockTTL     time.Duration // 仓库锁过期时间；看门狗按 TTL/3 自动续约
+	RepoLockWait    time.Duration // 抢不到锁时最多排队等多久，超时则任务失败
+	SSEPollInterval time.Duration // SSE 定时回查任务状态的间隔（Pub/Sub 无历史，需要兜底）
+}
+
+// Load 从环境变量读取配置，缺省值面向 DeepSeek（OpenAI 兼容协议）。
+func Load() Config {
+	return Config{
+		BaseURL:       env("OPENAI_BASE_URL", "https://api.deepseek.com/v1"),
+		APIKey:        env("OPENAI_API_KEY", ""),
+		Model:         env("OPENAI_MODEL", "deepseek-chat"),
+		MaxIterations: envInt("AGENT_MAX_ITERATIONS", 40),
+		LLMTimeout:    time.Duration(envInt("AGENT_LLM_TIMEOUT_SEC", 180)) * time.Second,
+		VerifyTimeout: time.Duration(envInt("AGENT_VERIFY_TIMEOUT_SEC", 300)) * time.Second,
+		HTTPAddr:      env("HTTP_ADDR", ":8787"),
+		MySQLDSN:      env("MYSQL_DSN", ""),
+		MaxWorkers:    envInt("MAX_WORKERS", 2),
+
+		RedisAddr:     env("REDIS_ADDR", ""),
+		RedisPassword: env("REDIS_PASSWORD", ""),
+		RedisDB:       envIntAllowZero("REDIS_DB", 0),
+		RedisPrefix:   env("REDIS_PREFIX", "codebug"),
+		InstanceID:    env("INSTANCE_ID", uuid.NewString()[:8]),
+
+		RepoLockTTL:     time.Duration(envInt("REPO_LOCK_TTL_SEC", 90)) * time.Second,
+		RepoLockWait:    time.Duration(envIntAllowZero("REPO_LOCK_WAIT_SEC", 180)) * time.Second,
+		SSEPollInterval: time.Duration(envInt("SSE_POLL_SEC", 10)) * time.Second,
+	}
+}
+
+// RedisEnabled 表示是否配置了 Redis（决定事件总线与锁用哪种实现）。
+func (c Config) RedisEnabled() bool { return c.RedisAddr != "" }
+
+
+// Validate 只校验真正必需的项，缺 key 就没法跑，早失败早报错。
+func (c Config) Validate() error {
+	if c.APIKey == "" {
+		return os.ErrInvalid
+	}
+	return nil
+}
+
+func env(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(key string, def int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
+}
+
+// envIntAllowZero 用于 0 本身是合法取值的项（如 RedisDB、等待 0 秒=不等待）。
+func envIntAllowZero(key string, def int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return def
+}

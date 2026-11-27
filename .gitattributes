@@ -1,0 +1,11 @@
+# 统一换行符：仓库内与工作区都用 LF。
+#
+# 不这么做的话，Windows 上 core.autocrlf 会把检出的 .go 文件转成 CRLF，
+# 而模型给的 old_string 是 LF，edit_file 匹配不上会白烧几轮——
+# 这个坑在 internal/tools/fs.go 里已经打过补丁，从源头避免更省事。
+* text=auto eol=lf
+
+*.exe binary
+*.png binary
+*.jpg binary
+*.gif binary
