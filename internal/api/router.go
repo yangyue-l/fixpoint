@@ -12,10 +12,12 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/liu/codebug/internal/agent"
+	"github.com/liu/codebug/internal/auth"
 	"github.com/liu/codebug/internal/broker"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/lock"
 	"github.com/liu/codebug/internal/queue"
+	"github.com/liu/codebug/internal/ratelimit"
 	"github.com/liu/codebug/internal/store"
 )
 
@@ -29,17 +31,22 @@ type Deps struct {
 	Bus    broker.Bus  // 为空则退化为进程内事件总线
 	Locker lock.Locker // 为空则退化为进程内锁
 	Queue  queue.Queue // 为空则退化为进程内队列
+
+	Keys    *auth.Set         // 为空表示不启用鉴权
+	Limiter ratelimit.Limiter // 为空则退化为进程内限流
 }
 
 // Server 聚合 API 所需的全部依赖。
 type Server struct {
-	engine *agent.Engine
-	store  store.Store
-	bus    broker.Bus
-	locker lock.Locker
-	queue  queue.Queue
-	worker bool
-	cfg    config.Config
+	engine  *agent.Engine
+	store   store.Store
+	bus     broker.Bus
+	locker  lock.Locker
+	queue   queue.Queue
+	keys    *auth.Set
+	limiter ratelimit.Limiter
+	worker  bool
+	cfg     config.Config
 }
 
 // New 构造 API 服务。
@@ -56,14 +63,22 @@ func New(engine *agent.Engine, cfg config.Config, d Deps) *Server {
 	if d.Queue == nil {
 		d.Queue = queue.NewLocal(cfg.MaxWorkers, 0)
 	}
+	if d.Limiter == nil {
+		d.Limiter = ratelimit.NewLocal()
+	}
+	if d.Keys == nil {
+		d.Keys = auth.New(nil)
+	}
 	return &Server{
-		engine: engine,
-		store:  d.Store,
-		bus:    d.Bus,
-		locker: d.Locker,
-		queue:  d.Queue,
-		worker: cfg.Worker,
-		cfg:    cfg,
+		engine:  engine,
+		store:   d.Store,
+		bus:     d.Bus,
+		locker:  d.Locker,
+		queue:   d.Queue,
+		keys:    d.Keys,
+		limiter: d.Limiter,
+		worker:  cfg.Worker,
+		cfg:     cfg,
 	}
 }
 
@@ -74,20 +89,26 @@ func (s *Server) Router() *gin.Engine {
 
 	// /healthz 直接暴露运行模式：多实例联调时一眼看出哪个实例连了中间件、
 	// 哪个还在跑进程内实现（后者说明配置漏了，跨实例必然出问题）。
+	// 它不需要鉴权：探针（k8s / 负载均衡）拿不到密钥，探不通就等于全下线。
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
-			"status":   "ok",
-			"model":    s.cfg.Model,
-			"instance": s.cfg.InstanceID,
-			"bus":      s.bus.Mode(),
-			"lock":     s.locker.Mode(),
-			"queue":    s.queue.Mode(),
-			"worker":   s.worker,
+			"status":    "ok",
+			"model":     s.cfg.Model,
+			"instance":  s.cfg.InstanceID,
+			"bus":       s.bus.Mode(),
+			"lock":      s.locker.Mode(),
+			"queue":     s.queue.Mode(),
+			"ratelimit": s.limiter.Mode(),
+			"auth":      s.keys.Len() > 0,
+			"worker":    s.worker,
 		})
 	})
 
 	v1 := r.Group("/api/v1")
+	// 顺序不能换：先鉴权再限流，否则未认证请求也能消耗配额
+	v1.Use(s.authMiddleware(), s.rateLimitMiddleware())
 	{
+
 		v1.POST("/tasks", s.createTask)
 		v1.GET("/tasks", s.listTasks)
 		v1.GET("/tasks/:id", s.getTask)

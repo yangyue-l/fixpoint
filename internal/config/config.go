@@ -40,6 +40,15 @@ type Config struct {
 	RabbitMQURL string // 为空则用进程内队列（重启会丢在跑的任务）
 	QueueName   string // 主队列名，多项目共用同一 broker 时区分
 	Worker      bool   // 本实例是否消费队列；纯 API 实例设为 false
+
+	// —— 四期：鉴权与限流 ——
+
+	APIKeys string // "name:secret[:rpm[:task_rpm]],..."；为空则关闭鉴权
+	// 每个调用方每分钟的通用请求上限；0 表示不限
+	RateLimitRPM int
+	// 提交任务（POST /tasks）的每分钟上限。单次任务要编译整个仓库，
+	// 和读接口不是一个量级，所以单独一个桶。
+	TaskRateLimitRPM int
 }
 
 // Load 从环境变量读取配置，缺省值面向 DeepSeek（OpenAI 兼容协议）。
@@ -68,6 +77,10 @@ func Load() Config {
 		RabbitMQURL: env("RABBITMQ_URL", ""),
 		QueueName:   env("QUEUE_NAME", "codebug.tasks"),
 		Worker:      envBool("WORKER", true),
+
+		APIKeys:          env("API_KEYS", ""),
+		RateLimitRPM:     envIntAllowZero("RATE_LIMIT_RPM", 120),
+		TaskRateLimitRPM: envIntAllowZero("TASK_RATE_LIMIT_RPM", 10),
 	}
 }
 

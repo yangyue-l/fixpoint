@@ -9,27 +9,32 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
 	"github.com/liu/codebug/internal/agent"
+	"github.com/liu/codebug/internal/auth"
 	"github.com/liu/codebug/internal/broker"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/lock"
 	"github.com/liu/codebug/internal/queue"
+	"github.com/liu/codebug/internal/ratelimit"
 	"github.com/liu/codebug/internal/runner"
 	"github.com/liu/codebug/internal/store"
 )
 
 // App 是装配好的运行期依赖。
 type App struct {
-	Cfg    config.Config
-	Store  store.Store
-	Bus    broker.Bus
-	Locker lock.Locker
-	Queue  queue.Queue
-	Engine *agent.Engine
+	Cfg     config.Config
+	Store   store.Store
+	Bus     broker.Bus
+	Locker  lock.Locker
+	Queue   queue.Queue
+	Keys    *auth.Set
+	Limiter ratelimit.Limiter
+	Engine  *agent.Engine
 
 	rdb *redis.Client
 }
@@ -52,6 +57,14 @@ func Build(ctx context.Context, cfg config.Config) (*App, error) {
 	}
 	a.rdb = rdb
 	a.Bus, a.Locker = buildCoordination(cfg, rdb)
+	a.Limiter = buildLimiter(cfg, rdb)
+
+	keys, err := buildKeys(cfg)
+	if err != nil {
+		a.Close()
+		return nil, err
+	}
+	a.Keys = keys
 
 	q, err := buildQueue(cfg)
 	if err != nil {
@@ -151,4 +164,33 @@ func buildQueue(cfg config.Config) (queue.Queue, error) {
 	}
 	log.Printf("已连接 RabbitMQ（队列 %s，prefetch=%d）", cfg.QueueName, cfg.MaxWorkers)
 	return q, nil
+}
+
+// buildLimiter 按是否连上 Redis 组装限流器。
+func buildLimiter(cfg config.Config, rdb *redis.Client) ratelimit.Limiter {
+	if rdb == nil {
+		log.Printf("未配置 REDIS_ADDR：限流退化为进程内令牌桶（实际放行量 = %d rpm × 实例数）",
+			cfg.RateLimitRPM)
+		return ratelimit.NewLocal()
+	}
+	log.Printf("限流走 Redis 令牌桶：通用 %d rpm，提交任务 %d rpm",
+		cfg.RateLimitRPM, cfg.TaskRateLimitRPM)
+	return ratelimit.NewRedis(rdb, cfg.RedisPrefix)
+}
+
+// buildKeys 解析 API Key。空配置不是错误，但必须告警——
+// 静默不鉴权是这个项目最容易被忽视的安全问题。
+func buildKeys(cfg config.Config) (*auth.Set, error) {
+	keys, err := auth.ParseKeys(cfg.APIKeys)
+	if err != nil {
+		return nil, fmt.Errorf("解析 API_KEYS 失败: %w", err)
+	}
+	set := auth.New(keys)
+	if set.Len() == 0 {
+		log.Println("警告：未配置 API_KEYS，/api/v1/* 对任何调用方开放，生产环境必须配置")
+		return set, nil
+	}
+	log.Printf("已启用 API Key 鉴权：%d 个调用方（%s）",
+		set.Len(), strings.Join(set.Names(), ", "))
+	return set, nil
 }
