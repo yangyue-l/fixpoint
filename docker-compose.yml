@@ -49,4 +49,18 @@ services:
       retries: 20
       start_period: 20s
 
-# 三期要加 RabbitMQ 时在这里追加，Bus 接口已经预留了换实现的余地。
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    container_name: codebug-rabbitmq
+    ports:
+      - "5672:5672"   # AMQP
+      - "15672:15672" # 管理界面 http://127.0.0.1:15672
+    environment:
+      RABBITMQ_DEFAULT_USER: codebug
+      RABBITMQ_DEFAULT_PASS: codebug123
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s

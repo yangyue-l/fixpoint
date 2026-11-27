@@ -1,0 +1,154 @@
+// Package app 把所有组件装配起来。
+//
+// 存在的理由很实际：cmd/server 与 cmd/worker 需要同一套装配
+// （存储、Redis、总线、锁、队列、模型引擎），只是入口形态不同。
+// 装配逻辑写两遍，迟早出现「worker 连的库和 server 不是同一个」这种事故。
+package app
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"github.com/liu/codebug/internal/agent"
+	"github.com/liu/codebug/internal/broker"
+	"github.com/liu/codebug/internal/config"
+	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/queue"
+	"github.com/liu/codebug/internal/runner"
+	"github.com/liu/codebug/internal/store"
+)
+
+// App 是装配好的运行期依赖。
+type App struct {
+	Cfg    config.Config
+	Store  store.Store
+	Bus    broker.Bus
+	Locker lock.Locker
+	Queue  queue.Queue
+	Engine *agent.Engine
+
+	rdb *redis.Client
+}
+
+// Build 按配置装配全部组件。任何一项连不上都直接失败，
+// 不静默降级——配了中间件就是奔着多实例去的，悄悄退回单机版会让人排查一整晚。
+func Build(ctx context.Context, cfg config.Config) (*App, error) {
+	a := &App{Cfg: cfg, Engine: agent.New(cfg)}
+
+	st, err := openStore(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	a.Store = st
+
+	rdb, err := dialRedis(ctx, cfg)
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	a.rdb = rdb
+	a.Bus, a.Locker = buildCoordination(cfg, rdb)
+
+	q, err := buildQueue(cfg)
+	if err != nil {
+		a.Close()
+		return nil, err
+	}
+	a.Queue = q
+	return a, nil
+}
+
+// Runner 用当前依赖构造执行器。
+func (a *App) Runner() *runner.Runner {
+	return runner.New(runner.Deps{
+		Engine: a.Engine,
+		Store:  a.Store,
+		Bus:    a.Bus,
+		Locker: a.Locker,
+		Cfg:    a.Cfg,
+	})
+}
+
+// Close 逆序释放资源。
+func (a *App) Close() {
+	if a.Queue != nil {
+		_ = a.Queue.Close()
+	}
+	if a.rdb != nil {
+		_ = a.rdb.Close()
+	}
+	if a.Store != nil {
+		_ = a.Store.Close()
+	}
+}
+
+// openStore 优先用 MySQL，未配置 DSN 时退化为内存实现。
+// 退化是有意为之：让人可以 clone 下来直接跑，不必先装数据库。
+func openStore(ctx context.Context, cfg config.Config) (store.Store, error) {
+	if cfg.MySQLDSN == "" {
+		log.Println("未配置 MYSQL_DSN，使用内存存储（重启即丢，勿用于生产）")
+		return store.NewMemory(), nil
+	}
+	st, err := store.NewMySQL(ctx, cfg.MySQLDSN)
+	if err != nil {
+		return nil, fmt.Errorf("初始化存储失败: %w", err)
+	}
+	log.Println("已连接 MySQL")
+	return st, nil
+}
+
+// dialRedis 在配置了 REDIS_ADDR 时建立连接并探活。
+func dialRedis(ctx context.Context, cfg config.Config) (*redis.Client, error) {
+	if !cfg.RedisEnabled() {
+		return nil, nil
+	}
+	rdb := redis.NewClient(&redis.Options{
+		Addr:         cfg.RedisAddr,
+		Password:     cfg.RedisPassword,
+		DB:           cfg.RedisDB,
+		DialTimeout:  3 * time.Second,
+		ReadTimeout:  3 * time.Second,
+		WriteTimeout: 3 * time.Second,
+	})
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := rdb.Ping(pingCtx).Err(); err != nil {
+		_ = rdb.Close()
+		return nil, fmt.Errorf("连接 Redis 失败: %w", err)
+	}
+	return rdb, nil
+}
+
+// buildCoordination 按是否连上 Redis 组装事件总线与锁。
+func buildCoordination(cfg config.Config, rdb *redis.Client) (broker.Bus, lock.Locker) {
+	if rdb == nil {
+		log.Println("未配置 REDIS_ADDR：事件总线与仓库锁退化为进程内实现（仅单实例可用）")
+		return broker.NewLocal(), lock.NewLocal()
+	}
+	log.Printf("已连接 Redis %s（前缀 %s）：事件总线走 Pub/Sub，仓库锁走 SET NX PX",
+		cfg.RedisAddr, cfg.RedisPrefix)
+	return broker.NewRedis(rdb, broker.RedisOptions{Prefix: cfg.RedisPrefix}),
+		lock.NewRedis(rdb, cfg.RedisPrefix)
+}
+
+// buildQueue 按是否配置 RABBITMQ_URL 组装任务队列。
+func buildQueue(cfg config.Config) (queue.Queue, error) {
+	if cfg.RabbitMQURL == "" {
+		log.Println("未配置 RABBITMQ_URL：任务队列退化为进程内实现（重启会丢在跑的任务）")
+		return queue.NewLocal(cfg.MaxWorkers, 0), nil
+	}
+	q, err := queue.NewAMQP(queue.AMQPOptions{
+		URL:      cfg.RabbitMQURL,
+		Queue:    cfg.QueueName,
+		Prefetch: cfg.MaxWorkers,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("初始化任务队列失败: %w", err)
+	}
+	log.Printf("已连接 RabbitMQ（队列 %s，prefetch=%d）", cfg.QueueName, cfg.MaxWorkers)
+	return q, nil
+}

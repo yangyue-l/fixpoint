@@ -5,6 +5,7 @@ package config
 import (
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -33,6 +34,12 @@ type Config struct {
 	RepoLockTTL     time.Duration // 仓库锁过期时间；看门狗按 TTL/3 自动续约
 	RepoLockWait    time.Duration // 抢不到锁时最多排队等多久，超时则任务失败
 	SSEPollInterval time.Duration // SSE 定时回查任务状态的间隔（Pub/Sub 无历史，需要兜底）
+
+	// —— 三期：任务派发 ——
+
+	RabbitMQURL string // 为空则用进程内队列（重启会丢在跑的任务）
+	QueueName   string // 主队列名，多项目共用同一 broker 时区分
+	Worker      bool   // 本实例是否消费队列；纯 API 实例设为 false
 }
 
 // Load 从环境变量读取配置，缺省值面向 DeepSeek（OpenAI 兼容协议）。
@@ -57,6 +64,10 @@ func Load() Config {
 		RepoLockTTL:     time.Duration(envInt("REPO_LOCK_TTL_SEC", 90)) * time.Second,
 		RepoLockWait:    time.Duration(envIntAllowZero("REPO_LOCK_WAIT_SEC", 180)) * time.Second,
 		SSEPollInterval: time.Duration(envInt("SSE_POLL_SEC", 10)) * time.Second,
+
+		RabbitMQURL: env("RABBITMQ_URL", ""),
+		QueueName:   env("QUEUE_NAME", "codebug.tasks"),
+		Worker:      envBool("WORKER", true),
 	}
 }
 
@@ -95,4 +106,20 @@ func envIntAllowZero(key string, def int) int {
 		}
 	}
 	return def
+}
+
+// envBool 只认明确写出的真值，写错就当 false 太危险，
+// 所以非法输入回落默认值并保持默认行为。
+func envBool(key string, def bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch v {
+	case "":
+		return def
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
 }
