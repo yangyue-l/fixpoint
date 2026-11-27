@@ -4,6 +4,10 @@
 
 一个可以当成服务跑、也可以挂进 AI 编辑器的 Go Agent 内核。gin 服务端是主体，MCP Server 与 CLI 复用同一套内核。
 
+> **文档**：[API 参考](docs/api.md) · [运维手册](docs/operations.md) · [开发指南](docs/development.md) · [变更记录](CHANGELOG.md)
+>
+> 本文是总览：为什么这么设计、架构长什么样、实测数据如何。细节在 `docs/` 里。
+
 ---
 
 ## 它解决什么问题
