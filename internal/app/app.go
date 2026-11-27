@@ -22,6 +22,7 @@ import (
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/metrics"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/ratelimit"
 	"github.com/liu/codebug/internal/runner"
@@ -41,6 +42,9 @@ type App struct {
 	Limiter ratelimit.Limiter
 	Cases   cases.Store
 	Engine  *agent.Engine
+	// Metrics 是本进程的指标注册表，API 与 worker 共用同一个：
+	// 同进程既接 HTTP 又消费队列时（默认配置），一次抓取就能看到两边的数字。
+	Metrics *metrics.Registry
 
 	rdb *redis.Client
 }
@@ -48,7 +52,7 @@ type App struct {
 // Build 按配置装配全部组件。任何一项连不上都直接失败，
 // 不静默降级——配了中间件就是奔着多实例去的，悄悄退回单机版会让人排查一整晚。
 func Build(ctx context.Context, cfg config.Config) (*App, error) {
-	a := &App{Cfg: cfg, Engine: agent.New(cfg)}
+	a := &App{Cfg: cfg, Engine: agent.New(cfg), Metrics: metrics.New()}
 
 	// 先把上次进程被 kill 时留下的 worktree 清掉。放在这里而不是各 main 里：
 	// server 与 worker 都要做，漏一个就会出现「跑久了建不了 worktree」这种偏门故障。
@@ -134,13 +138,14 @@ func (k *Kernel) Close() {
 // Runner 用当前依赖构造执行器。
 func (a *App) Runner() *runner.Runner {
 	return runner.New(runner.Deps{
-		Engine: a.Engine,
-		Store:  a.Store,
-		Bus:    a.Bus,
-		Locker: a.Locker,
-		Cancel: a.Cancel,
-		Cases:  a.Cases,
-		Cfg:    a.Cfg,
+		Engine:  a.Engine,
+		Store:   a.Store,
+		Bus:     a.Bus,
+		Locker:  a.Locker,
+		Cancel:  a.Cancel,
+		Cases:   a.Cases,
+		Cfg:     a.Cfg,
+		Metrics: a.Metrics,
 	})
 }
 

@@ -2,12 +2,15 @@ package runner
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/broker"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/metrics"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/store"
 )
@@ -60,6 +63,49 @@ func TestHandleMissingTask(t *testing.T) {
 	}
 }
 
+// TestHandleCountsMetrics 确认任务结果进了指标。
+//
+// worker 不接业务 HTTP，这些数字是唯一能看到「处理了多少、失败多少、
+// 现在几个在跑」的地方——没有它就只能靠数日志。
+func TestHandleCountsMetrics(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Config{InstanceID: "test"}
+	repo := t.TempDir()
+
+	run := func(eng *fakeEngine) string {
+		mem := store.NewMemory()
+		reg := metrics.New()
+		r := New(Deps{Store: mem, Bus: broker.NewLocal(), Cfg: cfg, Metrics: reg})
+		r.fx = newFixer(eng, lock.NewLocal(), nil, cfg) // 换成可控的假引擎
+
+		task := &store.Task{ID: "t-mx", RepoPath: repo, Problem: "x", Status: store.StatusPending}
+		if err := mem.CreateTask(ctx, task); err != nil {
+			t.Fatalf("建任务失败: %v", err)
+		}
+		if err := r.Handle(ctx, queue.Job{TaskID: task.ID, Repo: repo}); err != nil {
+			t.Fatalf("执行失败: %v", err)
+		}
+
+		var b strings.Builder
+		reg.Export(&b)
+		return b.String()
+	}
+
+	okOut := run(&fakeEngine{report: &agent.Report{OK: true}})
+	if !strings.Contains(okOut, `codebug_worker_tasks_total{status="succeeded"} 1`) {
+		t.Fatalf("成功的任务应该计入指标:\n%s", okOut)
+	}
+	if !strings.Contains(okOut, "codebug_worker_tasks_active 0") {
+		t.Fatalf("任务结束后在跑数应回到 0:\n%s", okOut)
+	}
+
+	// 引擎报错 → 任务落成 failed，指标也要如实反映
+	failOut := run(&fakeEngine{err: errors.New("模型超时")})
+	if !strings.Contains(failOut, `codebug_worker_tasks_total{status="failed"} 1`) {
+		t.Fatalf("失败的任务应该计入指标:\n%s", failOut)
+	}
+}
+
 // TestHandleVerifyTask 确认 verify 任务只跑验证：不调修复引擎、不抢仓库锁。
 //
 // 这条路径以前是同步跑在 API 实例上的，现在和修复任务共用 worker，
@@ -70,10 +116,8 @@ func TestHandleVerifyTask(t *testing.T) {
 	eng := &fakeEngine{report: &agent.Report{OK: true}}
 
 	cfg := config.Config{InstanceID: "test"}
-	r := &Runner{
-		d:  Deps{Store: mem, Bus: broker.NewLocal(), Cfg: cfg},
-		fx: newFixer(eng, lock.NewLocal(), nil, cfg),
-	}
+	r := New(Deps{Store: mem, Bus: broker.NewLocal(), Cfg: cfg})
+	r.fx = newFixer(eng, lock.NewLocal(), nil, cfg) // 换成可控的假引擎
 
 	repo := t.TempDir()
 	task := &store.Task{ID: "t-verify", RepoPath: repo, Kind: store.TaskKindVerify, Status: store.StatusPending}

@@ -43,10 +43,8 @@ func TestHandleCanceledByCaller(t *testing.T) {
 	eng := &blockingEngine{started: make(chan struct{})}
 
 	cfg := config.Config{InstanceID: "test", RepoLockTTL: time.Minute}
-	r := &Runner{
-		d:  Deps{Store: mem, Bus: broker.NewLocal(), Cancel: sig, Cfg: cfg},
-		fx: newFixer(eng, lock.NewLocal(), nil, cfg),
-	}
+	r := New(Deps{Store: mem, Bus: broker.NewLocal(), Cancel: sig, Cfg: cfg})
+	r.fx = newFixer(eng, lock.NewLocal(), nil, cfg) // 换成可控的假引擎
 
 	repo := t.TempDir()
 	task := &store.Task{ID: "t-cancel", RepoPath: repo, Problem: "边界错", Status: store.StatusPending}
@@ -95,10 +93,8 @@ func TestHandleCanceledBeforeStart(t *testing.T) {
 	eng := &blockingEngine{started: make(chan struct{})}
 
 	cfg := config.Config{InstanceID: "test", RepoLockTTL: time.Minute}
-	r := &Runner{
-		d:  Deps{Store: mem, Bus: broker.NewLocal(), Cancel: cancel.NewLocal(), Cfg: cfg},
-		fx: newFixer(eng, lock.NewLocal(), nil, cfg),
-	}
+	r := New(Deps{Store: mem, Bus: broker.NewLocal(), Cancel: cancel.NewLocal(), Cfg: cfg})
+	r.fx = newFixer(eng, lock.NewLocal(), nil, cfg) // 换成可控的假引擎
 
 	task := &store.Task{ID: "t-pending-cancel", RepoPath: t.TempDir(), Problem: "x", Status: store.StatusCanceled}
 	if err := mem.CreateTask(ctx, task); err != nil {

@@ -40,6 +40,10 @@ type Config struct {
 	RabbitMQURL string // 为空则用进程内队列（重启会丢在跑的任务）
 	QueueName   string // 主队列名，多项目共用同一 broker 时区分
 	Worker      bool   // 本实例是否消费队列；纯 API 实例设为 false
+	// WorkerMetricsAddr 是 worker 的指标监听地址，为空表示不监听。
+	// worker 不接业务 HTTP，但没有指标就等于「跑在哪儿、处理了多少」全靠猜；
+	// 单独一个只读端口，只暴露 /metrics 与 /healthz。
+	WorkerMetricsAddr string
 
 	// —— 四期：鉴权与限流 ——
 
@@ -97,6 +101,9 @@ func Load() Config {
 		RabbitMQURL: env("RABBITMQ_URL", ""),
 		QueueName:   env("QUEUE_NAME", "codebug.tasks"),
 		Worker:      envBool("WORKER", true),
+		// 默认不监听：同一台机器上起多个 worker 会抢端口，
+		// 要不要暴露指标由部署方式决定
+		WorkerMetricsAddr: env("WORKER_METRICS_ADDR", ""),
 
 		APIKeys:              env("API_KEYS", ""),
 		RateLimitRPM:         envIntAllowZero("RATE_LIMIT_RPM", 120),

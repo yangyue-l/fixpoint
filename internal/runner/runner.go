@@ -23,6 +23,7 @@ import (
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/metrics"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/store"
 )
@@ -40,19 +41,38 @@ type Deps struct {
 	Cancel cancel.Signal
 	Cases  cases.Store
 	Cfg    config.Config
+	// Metrics 是本进程的指标注册表，为空时用一个丢弃的注册表——
+	// 单测里没人看指标，这样就不必在每个调用点判空。
+	Metrics *metrics.Registry
 }
 
 // Runner 消费队列并执行任务。
 type Runner struct {
 	d  Deps
 	fx *Fixer
+	mx *runMetrics
+}
+
+// runMetrics 是执行层的指标句柄。
+//
+// worker 不接业务 HTTP，没有这些数字就只能靠日志数「跑了几个、几个失败」。
+type runMetrics struct {
+	tasks  *metrics.Counter
+	active *metrics.Gauge
 }
 
 // New 构造执行器。
 func New(d Deps) *Runner {
+	if d.Metrics == nil {
+		d.Metrics = metrics.New()
+	}
 	return &Runner{
 		d:  d,
 		fx: NewFixer(d.Engine, d.Locker, d.Cases, d.Cfg),
+		mx: &runMetrics{
+			tasks:  d.Metrics.Counter("codebug_worker_tasks_total", "worker 处理完的任务数（按结果）"),
+			active: d.Metrics.Gauge("codebug_worker_tasks_active", "worker 正在处理的任务数"),
+		},
 	}
 }
 
@@ -143,6 +163,9 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 
 	// 结束信号放在最外层 defer：它是最后执行的，保证在所有事件之后发出
 	defer func() { _ = r.d.Bus.Finish(context.Background(), task.ID) }()
+
+	r.mx.active.Add(1)
+	defer r.mx.active.Add(-1)
 
 	runCtx, cancel := context.WithTimeout(ctx, taskTimeout)
 	defer cancel()
@@ -246,6 +269,7 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 	log.Printf("[%s] 任务 %s 完成: status=%s stage=%s steps=%d 耗时=%s",
 		r.d.Cfg.InstanceID, task.ID, task.Status, task.Stage, task.Steps,
 		time.Since(start).Round(time.Millisecond))
+	r.mx.tasks.Inc("status", string(task.Status))
 
 	// 收尾事件也走推流，客户端据此关闭连接
 	_ = r.d.Bus.Publish(wctx, task.ID, agent.Event{Kind: "done", Content: task.Stage})
@@ -264,6 +288,7 @@ func (r *Runner) fail(ctx context.Context, taskID, msg string) {
 	task.Error = msg
 	_ = r.d.Store.UpdateTask(wctx, task)
 	_ = r.d.Bus.Publish(wctx, taskID, agent.Event{Kind: "error", Content: msg})
+	r.mx.tasks.Inc("status", string(store.StatusFailed))
 	log.Printf("[%s] 任务 %s 失败: %s", r.d.Cfg.InstanceID, taskID, msg)
 }
 
@@ -291,6 +316,7 @@ func (r *Runner) markCanceled(ctx context.Context, task *store.Task) {
 	task.Status = store.StatusCanceled
 	task.Error = "调用方取消"
 	_ = r.d.Store.UpdateTask(wctx, task)
+	r.mx.tasks.Inc("status", string(store.StatusCanceled))
 	log.Printf("[%s] 任务 %s 已按调用方要求中止", r.d.Cfg.InstanceID, task.ID)
 }
 

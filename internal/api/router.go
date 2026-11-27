@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/metrics"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/ratelimit"
 	"github.com/liu/codebug/internal/store"
@@ -43,6 +45,8 @@ type Deps struct {
 	Cancel cancel.Signal
 	// Cases 是案例库，只用于下架接口；为空则退化为空实现（下架直接拒绝）。
 	Cases cases.Store
+	// Metrics 是与 worker 共用的指标注册表；为空则自建一个。
+	Metrics *metrics.Registry
 	// CaseMode 是历史案例库的实现名（off / milvus），仅用于 /healthz 展示。
 	CaseMode string
 }
@@ -106,7 +110,7 @@ func New(cfg config.Config, d Deps) *Server {
 		caseMode: d.CaseMode,
 		worker:   cfg.Worker,
 		cfg:      cfg,
-		metrics:  newHTTPMetrics(),
+		metrics:  newHTTPMetrics(d.Metrics),
 		cases:    d.Cases,
 	}
 }
@@ -166,16 +170,26 @@ func (s *Server) Router() *gin.Engine {
 // 两条 COUNT 查询的代价远低于引入一套指标聚合。
 func (s *Server) exposeMetrics(c *gin.Context) {
 	var b strings.Builder
-	s.metrics.write(&b)
+	s.metrics.reg.Export(&b)
 
 	if st, err := s.store.Stats(c.Request.Context()); err == nil {
-		writeTaskMetrics(&b, st)
+		metrics.WriteTaskStats(&b, st.Succeeded, st.Failed, st.Inflight)
 	} else {
 		// 库挂了也要输出 HTTP 指标：抓取端拿到半份数据，比拿到 500 有用得多
 		log.Printf("采集任务指标失败（本次只输出 HTTP 指标）: %v", err)
 	}
 
-	writeInstanceInfo(&b, s.cfg, s.bus.Mode(), s.locker.Mode(), s.queue.Mode(), s.cancel.Mode(), s.caseMode)
+	metrics.WriteInstanceInfo(&b, []string{
+		"instance", s.cfg.InstanceID,
+		"model", s.cfg.Model,
+		"worker", strconv.FormatBool(s.cfg.Worker),
+		"bus", s.bus.Mode(),
+		"lock", s.locker.Mode(),
+		"queue", s.queue.Mode(),
+		"cancel", s.cancel.Mode(),
+		"cases", s.caseMode,
+	})
+
 	c.Header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	c.String(http.StatusOK, b.String())
 }

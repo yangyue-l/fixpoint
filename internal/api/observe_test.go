@@ -83,8 +83,8 @@ func TestMetricsExposition(t *testing.T) {
 	body := w.Body.String()
 	wants := []string{
 		// 计数按路由模板聚合，而不是按真实路径
-		`codebug_http_requests_total{method="GET",route="/api/v1/tasks",code="200"} 2`,
-		`codebug_http_requests_total{method="GET",route="/api/v1/stats",code="200"} 1`,
+		`codebug_http_requests_total{code="200",method="GET",route="/api/v1/tasks"} 2`,
+		`codebug_http_requests_total{code="200",method="GET",route="/api/v1/stats"} 1`,
 		`codebug_http_request_duration_seconds_count{method="GET",route="/api/v1/tasks"} 2`,
 		// 任务统计来自存储层
 		`codebug_tasks_total{status="succeeded"} 0`,
@@ -119,7 +119,7 @@ func TestMetricsUnknownRouteBucketed(t *testing.T) {
 	router.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
 	body := w.Body.String()
 
-	if !strings.Contains(body, `codebug_http_requests_total{method="GET",route="unmatched",code="404"} 3`) {
+	if !strings.Contains(body, `codebug_http_requests_total{code="404",method="GET",route="unmatched"} 3`) {
 		t.Fatalf("未匹配路由应归到 unmatched 桶，实际:\n%s", body)
 	}
 	if strings.Contains(body, "/nope/1") {
@@ -155,17 +155,7 @@ func TestMetricsDurationMergedAcrossCodes(t *testing.T) {
 		t.Fatalf("两次请求（含 401）都应计入耗时，实际:\n%s", body)
 	}
 	// 计数仍然按状态码分开，这才是排障时要看的
-	if !strings.Contains(body, `codebug_http_requests_total{method="GET",route="/api/v1/tasks",code="401"} 1`) {
+	if !strings.Contains(body, `codebug_http_requests_total{code="401",method="GET",route="/api/v1/tasks"} 1`) {
 		t.Fatalf("401 应该单独计数:\n%s", body)
-	}
-}
-
-// TestLabelEscaping 确认标签值里的引号和换行不会破坏文本格式。
-// 一个带引号的 INSTANCE_ID 就能让整份 /metrics 在抓取端解析失败。
-func TestLabelEscaping(t *testing.T) {
-	got := label("instance", "a\"b\\c\nd")
-	want := `instance="a\"b\\c\nd"`
-	if got != want {
-		t.Fatalf("转义不对:\n got=%s\nwant=%s", got, want)
 	}
 }

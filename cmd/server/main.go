@@ -65,6 +65,7 @@ func main() {
 			Limiter:  a.Limiter,
 			Cases:    a.Cases,
 			CaseMode: a.Cases.Mode(),
+			Metrics:  a.Metrics,
 		}).Router(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
