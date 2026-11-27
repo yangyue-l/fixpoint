@@ -25,7 +25,7 @@
 | 同一个坑反复踩 | 修成功的案例存进 Milvus，下次开工前**用本地 bge-m3 做语义召回**，相似案例注入 prompt |
 | 用户点了取消，任务还在烧 | 取消 = 改库 + 跨实例信号：排队中的拦下，正在跑的当场中止，且**不记成失败** |
 | 一个只读的验证也能拖住整个 API | `/verify` 同样投递队列：API 实例零执行，结果落库、可取消、能推 SSE |
-| 跨实例出问题只能靠时间戳猜 | 每个请求有 `X-Request-ID`，一行访问日志串起调用方/路由/耗时，`/metrics` 暴露计数与耗时 |
+| 跨实例出问题只能靠时间戳猜 | 结构化日志 + W3C `traceparent` 跨进程传播：API、队列、worker 三段共用同一个 `trace_id` |
 | 案例修错了会一直带偏模型 | `DELETE /api/v1/cases/:id` 下架 + `CASE_RETENTION_DAYS` 保留期自动清理 |
 
 
@@ -164,6 +164,7 @@ sequenceDiagram
 | 向量模型 | Ollama + bge-m3（本地） | 1024 维多语言向量；问题描述不出本机。没模型时退化为字符 n-gram 哈希 |
 | MCP | modelcontextprotocol/go-sdk v1.8.0 | `fix_bug` / `verify_repo` 两个任务级工具 |
 | 测试 | miniredis v2.41.0 | 内存 Redis 做单测，真中间件做集成测试 |
+| 日志/追踪 | `log/slog` + 手写 traceparent | 标准库零依赖；W3C 格式，要接 Jaeger/Tempo 时换成 OTel SDK 即可 |
 | CI | GitHub Actions | 只跑 `windows-latest`：gofmt → build → vet → test |
 
 
@@ -194,6 +195,9 @@ internal/
   broker/           事件总线接口 + Redis Pub/Sub + 进程内降级
   lock/             分布式锁接口 + Redis 实现 + 进程内降级
   cancel/           取消信号接口 + Redis 实现 + 进程内降级
+  metrics/          指标注册表 + Prometheus 文本导出（API 与 worker 共用）
+  logging/          slog 装配 + 自动注入 trace_id / request_id
+  trace/            W3C traceparent 解析注入 + span 记录
   config/           环境变量 + .env 加载
   mcpserver/        MCP 工具实现
 migrations/         建表脚本（001 建表 / 002 调用方 / 003 任务类型）
@@ -303,6 +307,9 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 | `RABBITMQ_URL` | 空 | 为空则任务队列退化为进程内（重启丢任务） |
 | `QUEUE_NAME` | `codebug.tasks` | 主队列名；死信队列自动为 `<队列名>.dlq` |
 | `WORKER` | `true` | 本实例是否消费队列；纯 API 实例设 `false` |
+| `WORKER_METRICS_ADDR` | 空 | worker 的只读指标端口（如 `:9091`）；为空不监听 |
+| `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
+| `LOG_FORMAT` | `json` | `json`（给采集端）或 `text`（本地人读） |
 | `API_KEYS` | 空 | `name:secret[:rpm[:task_rpm]]`，逗号分隔；为空则不鉴权（启动告警）。**同名多条 = 轮换过渡期**（配额须一致） |
 | `RATE_LIMIT_RPM` | `120` | 每个调用方每分钟的通用请求上限，`0` 表示不限 |
 | `TASK_RATE_LIMIT_RPM` | `10` | 提交任务的每分钟上限，单独一个桶 |
@@ -370,24 +377,36 @@ SSE 事件类型：`history`（回放落库步骤）、`hint`（召回的历史�
 
 ### 可观测性
 
-每个请求带 `X-Request-ID`（调用方给了就沿用，没给就生成并回写），日志一行一条：
+日志是结构化的（默认 JSON，`LOG_FORMAT=text` 换成人读的），一条请求一行：
 
+```json
+{"time":"...","level":"INFO","msg":"http","method":"POST","route":"/api/v1/tasks","status":202,"duration_ms":33,"caller":"demo","ip":"127.0.0.1","trace_id":"4bf92f35...","span_id":"cb63dc3bb4beea7c","request_id":"04c0cfd3"}
 ```
-http GET /api/v1/tasks 200 21.998ms req=5a3501a3 caller=demo ip=127.0.0.1
+
+`trace_id` / `span_id` / `request_id` 由日志 handler 从 context 自动补，业务代码只写 `slog.InfoContext`。`X-Request-ID` 与 `traceparent` 都会回写响应头，调用方拿着它们就能去日志里找整条链路。
+
+CLI（`cr`）与 MCP 入口不装配这套：它们的日志是给人当场看的，保持文本格式更合适。
+
+一次任务执行在 worker 侧还会多一行 span：
+
+```json
+{"level":"INFO","msg":"span.end","span":"task.fix","trace_id":"4bf92f35...","span_id":"4dd09f15...","parent_span_id":"0bc81ba4...","duration_ms":21386,"task_id":"f2e90542...","status":"succeeded"}
 ```
 
 `GET /metrics` 是手写的 Prometheus 文本格式（不引 client_golang）：
 
 ```
-codebug_http_requests_total{method="GET",route="/api/v1/tasks",code="200"} 12
-codebug_http_requests_total{method="GET",route="/api/v1/tasks",code="401"} 3
+codebug_http_requests_total{code="200",method="GET",route="/api/v1/tasks"} 12
+codebug_http_requests_total{code="401",method="GET",route="/api/v1/tasks"} 3
 codebug_http_request_duration_seconds_count{method="GET",route="/api/v1/tasks"} 15
-codebug_tasks_total{status="succeeded"} 4
+codebug_worker_tasks_total{status="succeeded"} 4
 codebug_tasks_inflight 1
-codebug_instance_info{instance="obs3",model="deepseek-v4.1-flash",worker="true",bus="redis",lock="redis",queue="rabbitmq",cancel="redis",cases="milvus"} 1
+codebug_instance_info{bus="redis",cancel="redis",cases="milvus+async",instance="wrk1",lock="redis",model="...",queue="rabbitmq",worker="true"} 1
 ```
 
-两个刻意的细节：标签用**路由模板**而不是真实路径（否则 `/tasks/<每个 uuid>` 各生成一条时间序列，几个调用方就能把基数撑爆，404 统一归到 `unmatched` 桶）；**耗时按 `(方法, 路由)` 聚合**，状态码只留在计数里——同一路由的 200 和 401 如果各出一条 `_sum`/`_count`，标签组合就重复了，抓取端会整批报错而不是只丢一条。
+**worker 也有自己的只读指标端口**（`WORKER_METRICS_ADDR`，默认不监听）：worker 不接业务 HTTP，但它恰恰是按 CPU 扩的那一层，「处理了多少、现在几个在跑」不该只能靠数日志。同一个进程里 API 与 worker 共用一张指标注册表，一次抓取就能看到两边。
+
+三个刻意的细节：标签用**路由模板**而不是真实路径（否则 `/tasks/<每个 uuid>` 各生成一条时间序列，几个调用方就能把基数撑爆，404 统一归到 `unmatched` 桶）；**耗时按 `(方法, 路由)` 聚合**，状态码只留在计数里——同一路由的 200 和 401 如果各出一条 `_sum`/`_count`，标签组合就重复了，抓取端会整批报错而不是只丢一条；`duration_ms` 用毫秒整数而不是 slog 的 `Duration`（后者编码成纳秒，Loki 里写 `| json | duration_ms > 1000` 时很难受）。
 
 
 
@@ -544,6 +563,12 @@ MCP、CLI、队列原本各调各的引擎：HTTP 那条有仓库锁和案例召
 **33. 调用方标识用名字，不用密钥摘要。**
 一开始标识是「密钥 sha256 的前 8 位」，看起来很安全，但它把「换密钥」变成了灾难：摘要一变，限流桶和并发配额全部重置——轮换期间正好能刷一波，而那恰恰是最需要限流生效的时候。改成用名字之后，同名挂新旧两把密钥就自然指向同一个调用方、共用同一份额度，轮换变成「加一条 → 客户端切换 → 删一条」。名字本来就不是秘密（配置里有、启动日志里也打印），用它当标识不多泄漏任何东西；`Key` 结构体里依然没有 Secret 字段。
 
+**34. 追踪自己写，不引 OTel SDK。**
+这个项目没有 collector、也没有 trace 后端，把 SDK 引进来只会得到「spans 生成了一堆、没人收」的结果，还多十几个依赖。真正有价值的部分是**跨进程把同一次请求串起来**，而那部分就是 W3C `traceparent` 的解析与注入——几十行，格式是公开标准，将来要接 Jaeger/Tempo 时把这两个包换成 OTel SDK 即可，埋点位置不用动。span 走结构化日志输出，Loki/ELK 按 `trace_id` 一过滤就是完整时间线。
+
+**35. 指标注册表共用，但每个进程各暴露一份。**
+API 与 worker 用同一套指标代码，却各自暴露 `/metrics`——因为「这个数字是哪个实例的」本身就是要看的信息。同一个进程既接 HTTP 又消费队列时（默认配置）共用一张注册表，一次抓取能看到两边；拆开部署时两个端口各看各的，`codebug_instance_info` 里的 `worker` 标签能一眼区分。worker 的端口默认不开：同一台机器起多个 worker 会抢端口，要不要暴露由部署方式决定。
+
 
 
 
@@ -581,6 +606,8 @@ Fixture：`D:/tmp-codebug-fixture`，折扣边界 `>` 应为 `>=`，补丁 2 行
 | **保留期清理** | 90 天前的案例被删、当天的留下；保留期配 0 时一次都不清理 |
 | **遗留 worktree** | 建 worktree 后不 Close（模拟被 kill）→ 目录时间拨回 2 小时 → `Sweep` 后目录消失且 `git worktree list` 只剩主工作区 |
 | **案例写入异步化** | 日志顺序变成「已排队写入」→「任务完成」→「已存入案例库」，收尾路径不再等算向量与插库；`/healthz` 显示 `milvus+async` |
+| **worker 指标** | API 实例（`WORKER=false`）+ 独立 worker（`WORKER_METRICS_ADDR=:19091`）：worker 侧 `worker_tasks_total{succeeded}=1`、`worker_tasks_active=0`，API 侧只有 HTTP 计数，两边任务统计与实例身份格式一致 |
+| **跨进程追踪** | 客户端带固定 `traceparent` → API 的 `http` 行与 worker 的 `task.done` / `span.end` 行 `trace_id` 完全一致（`4bf92f35…`），worker 的 `parent_span_id` 指回 API 那一段 |
 
 | **密钥不外泄** | Redis 桶名只有调用方名字（`codebug:rl:task:demo`），全仓库与日志中无明文 |
 | **密钥轮换** | 同名两把密钥都通过鉴权、`Callers()=1 / Len()=2`；各请求一次后第 3 次 429（共用同一份额度） |
@@ -609,7 +636,7 @@ $env:OLLAMA_URL="http://127.0.0.1:11434"
 go test ./internal/cases/ -run Ollama -v
 ```
 
-覆盖的关键行为：工具越界与命令注入拒绝、CRLF 兼容、SSE 回放/实时/回查三条路径、`done` 不重复、跨实例 Pub/Sub、锁互斥/超时/取消/防误删、看门狗续约、gorm 的 NULL 列与 `clientFoundRows` 语义、建表脚本可重放（含 002/003 迁移）、队列投递/消费/背压、**断连后消息重投**、毒丸消息进死信、终态任务的幂等跳过、投递失败落成 failed、密钥解析与常量时间比对、令牌桶突发/补充/隔离、**多实例共享同一份配额**、鉴权先于限流、提交桶与读桶互不连坐、并发配额按调用方隔离且终态自动释放、向量归一化与相似度排序、低分案例被过滤、案例库故障不影响修复、**真模型的语义区分能力**、维度不匹配的启动拦截、**取消信号**（跨实例送达 / 排队窗口留存 / 重复取消幂等 / 不误判为失败）、**verify 任务走队列且不碰修复引擎**、三入口共用执行内核（锁 + 召回 + 存案例）、**Request-ID 生成与沿用**、**指标不重复标签、404 归桶、标签转义**、**案例下架与保留期**（真 Milvus：删后不再召回、重复下架报 0）、**遗留 worktree 清理**（含「刚建的不许动」）、**案例写入异步**（不阻塞 / 队列满丢弃 / 关闭排空）、**prompt 注入**（无案例时不出现案例小节、截断不劈开多字节字符）、**配置解析**（非法输入回落默认值、`.env` 不覆盖真实环境）。
+覆盖的关键行为：工具越界与命令注入拒绝、CRLF 兼容、SSE 回放/实时/回查三条路径、`done` 不重复、跨实例 Pub/Sub、锁互斥/超时/取消/防误删、看门狗续约、gorm 的 NULL 列与 `clientFoundRows` 语义、建表脚本可重放（含 002/003 迁移）、队列投递/消费/背压、**断连后消息重投**、毒丸消息进死信、终态任务的幂等跳过、投递失败落成 failed、密钥解析与常量时间比对、令牌桶突发/补充/隔离、**多实例共享同一份配额**、鉴权先于限流、提交桶与读桶互不连坐、并发配额按调用方隔离且终态自动释放、向量归一化与相似度排序、低分案例被过滤、案例库故障不影响修复、**真模型的语义区分能力**、维度不匹配的启动拦截、**取消信号**（跨实例送达 / 排队窗口留存 / 重复取消幂等 / 不误判为失败）、**verify 任务走队列且不碰修复引擎**、三入口共用执行内核（锁 + 召回 + 存案例）、**Request-ID 生成与沿用**、**指标不重复标签、404 归桶、标签转义**、**案例下架与保留期**（真 Milvus：删后不再召回、重复下架报 0）、**遗留 worktree 清理**（含「刚建的不许动」）、**案例写入异步**（不阻塞 / 队列满丢弃 / 关闭排空）、**prompt 注入**（无案例时不出现案例小节、截断不劈开多字节字符）、**配置解析**（非法输入回落默认值、`.env` 不覆盖真实环境）、**指标注册表**（标签顺序归一化、summary 的 `_sum`/`_count`、并发计数不丢样本）、**traceparent**（合法/非法矩阵、链路延续、span 父子关系、乱传头不影响请求）、**日志注入**（`trace_id`/`request_id` 自动补、`log.Printf` 桥接成 JSON）。
 
 `internal/` 下除 `cmd/` 外每个包都有测试。
 
@@ -641,8 +668,9 @@ CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：只跑 `windows-
 - **并发配额是软上限**：检查与建任务靠一把分布式锁包住，锁拿不到时放行（fail open），极端情况下会短暂超出。
 - **取消信号在没配 Redis 时只能取消本实例上的任务**：多实例部署下用户点了取消、任务却跑在别的实例上，这次取消会静默失效。`/healthz` 的 `cancel` 字段会显示 `local`，看到它就该补 `REDIS_ADDR`。
 - **取消与完成擦肩而过时按结果落库**：状态可能从 `canceled` 翻回 `succeeded`。宁可这样，也不丢掉一次已经跑完的真实修复。
-- **指标是每实例的**：worker 不接 HTTP，所以它没有 `/metrics`，worker 侧只能看日志。要跨实例看总量得靠 Prometheus 按实例抓取后聚合。
-- **没有分布式追踪**：只有 `X-Request-ID` + 访问日志，跨进程仍然靠 grep 同一个 ID，看不到 span 与耗时分解。
+- **指标是每实例的**：worker 的指标端口默认不开（要设 `WORKER_METRICS_ADDR`），跨实例看总量得靠 Prometheus 按实例抓取后聚合。
+- **追踪没有瀑布图**：只有 `traceparent` + span 日志，没有 OTel 的采样、批量上报与跨语言语义约定。要看「哪个 span 慢」得自己按 `duration_ms` 排序；要接 Jaeger/Tempo 得把 `internal/trace` 换成 SDK。
+- **日志没有采样与分级落盘**：全量写 stderr，靠采集端处理；`debug` 级别的日志量没做过压测。
 - **golangci-lint 还没进阻塞门禁**：见「测试」一节，配置未在本地验证过，先只报告不拦合并。
 - **只支持 Windows**。worktree、路径处理、`run_cmd` 的 `cmd.exe` 白名单都按 Windows 写的；也因此没有 Dockerfile——容器跑的是 Linux 用户态，一个跑不起来的镜像只是摆设。跨平台需要一轮真正的适配。
 
@@ -650,11 +678,9 @@ CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：只跑 `windows-
 
 1. **密钥热加载** —— 轮换已经能不停机，但每一步还得重启；重读 `.env` 才彻底免重启（Windows 上没有 SIGHUP，得走管理接口）
 2. **golangci-lint 转阻塞** —— 基线清零后摘掉 `continue-on-error`
-3. **分布式追踪** —— OpenTelemetry，把 API → 队列 → worker → 模型串成一条 trace
-4. **结构化日志** —— 现在是 `log.Printf` 文本，多实例聚合时得靠正则
-5. **案例容量上限** —— 保留期之外再加条数上限
-6. **worker 侧指标** —— worker 不接 HTTP，现在没有 `/metrics`，只能看日志
-7. **Linux/macOS 适配** —— 路径与命令白名单的平台差异，之后才谈得上 Dockerfile
+3. **接 OTel（可选）** —— 需要采样、批量上报或瀑布图时，把 `internal/trace` 换成 OTel SDK
+4. **案例容量上限** —— 保留期之外再加条数上限
+5. **Linux/macOS 适配** —— 路径与命令白名单的平台差异，之后才谈得上 Dockerfile
 
 
 

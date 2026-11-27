@@ -42,6 +42,9 @@ internal/auth                API Key 解析 + 常量时间比对（不存明文�
 internal/ratelimit           令牌桶限流：Redis Lua 共享 / 进程内降级
 internal/cases               历史案例库：哈希/bge-m3 向量 + Milvus REST + 空实现
                              + 下架（Delete）+ 保留期（DeleteBefore）+ 异步写（Async）
+internal/metrics             指标注册表（Counter/Gauge/Summary）+ Prometheus 文本导出
+internal/logging             slog 装配 + 自动注入 trace_id / span_id / request_id
+internal/trace               W3C traceparent 解析注入 + span 记录（走 slog）
 internal/api                 gin 路由、SSE 推流、任务投递、鉴权与限流中间件、
                              Request-ID / 访问日志 / 手写 /metrics
 internal/workspace           worktree 生命周期 + diff + Sweep（清理被 kill 留下的）
@@ -117,10 +120,9 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
 
 1. **密钥热加载**（未开始）：轮换已能不停机，但每一步还得重启；Windows 没有 SIGHUP，得走管理接口。
 2. **golangci-lint 转阻塞**（未开始）：配置还没在本地验证过，见「环境坑」。
-4. **分布式追踪**（未开始）：现在只有 Request-ID + 文本日志，跨进程靠 grep。
-5. **结构化日志**（未开始）：`log.Printf` 文本，多实例聚合要靠正则。
-6. **案例容量上限**（未开始）：保留期只管「太老的」，不管「太多了」。
-7. **Linux/macOS 适配**（未开始）：只按 Windows 调过；跨平台之后才谈得上 Dockerfile。
+3. **接 OTel（可选）**（未开始）：需要采样/批量上报/瀑布图时，把 internal/trace 换成 SDK。
+4. **案例容量上限**（未开始）：保留期只管「太老的」，不管「太多了」。
+5. **Linux/macOS 适配**（未开始）：只按 Windows 调过；跨平台之后才谈得上 Dockerfile。
 
 ## 五期 并发上限 + 案例召回（本轮完成）
 
@@ -268,6 +270,37 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
   当 false 会悄悄关开关）、`envInt` 与 `envIntAllowZero` 的区别、关键默认值
   不许变、`.env` 不覆盖已存在的环境变量。
 
+## 十一期 可观测性补完（指标注册表 / 日志 / 追踪）
+
+**指标（internal/metrics）**
+- 从 api 包抽出来，因为 worker 也要暴露指标——它不接业务 HTTP，但恰恰是按 CPU
+  扩的那一层，「处理了多少、现在几个在跑」不该只能靠数日志。
+- 通用 Counter / Gauge / Summary + 文本导出。**标签按 key 排序归一化**：
+  不排序的话 `route=x,code=200` 与 `code=200,route=x` 是两条序列，
+  导出后标签重复，Prometheus 抓取端整批报错。
+- 耗时按 `(方法, 路由)` 聚合，状态码只留在计数里（同路由 200/401 各出一条
+  `_sum`/`_count` 就会重复标签）。
+- `formatValue`：`_count` 出整数、`_sum` 固定六位小数（否则 0.4 秒显示成 0）。
+- API 与 worker 共用 app 里那一个注册表；worker 的端口 `WORKER_METRICS_ADDR`
+  默认不开（同机多 worker 会抢端口），只挂 `/metrics` 与 `/healthz`。
+  端口 bind 失败只告警，任务照常跑。
+
+**日志（internal/logging）**
+- slog + JSON handler（`LOG_FORMAT=text` 换人读的），`LOG_LEVEL` 控级别。
+- ctxHandler 从 context 补 trace_id / span_id / request_id；`WithAttrs`/`WithGroup`
+  必须转发，否则 `logger.With(...)` 之后就丢标识。
+- 存量 `log.Printf` 用一个 writer 桥接进 slog：否则一个进程里两种格式，
+  采集端要写两套解析。桥接后 `log.SetFlags(0)`，时间戳交给 slog。
+
+**追踪（internal/trace）**
+- 手写 W3C traceparent，不引 OTel SDK：没有 collector/后端，引进来只会
+  「spans 生成了一堆没人收」。有价值的是跨进程串起来，那就是 traceparent。
+- `Continue`（接链路，不产日志）与 `Start`（开 span，结束时打一行）分工。
+  HTTP 只 Continue（访问日志已足够），任务执行才 Start。
+- 传播路径：HTTP 头 → 响应头回写 → `queue.Job.TraceParent` → worker 取出后
+  `Continue` 再接 `Start`。老消息没有该字段就新开一条，解析失败不报错。
+- `duration_ms` 用毫秒整数，不用 `slog.Duration`（编码成纳秒，Loki 里难过滤）。
+
 ## 运行方式
 
 ```bash
@@ -333,6 +366,8 @@ store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_
 | 端到端回归 | 改动全部落地后跑一次真实修复：21s / 6 轮 succeeded，案例库重新入库 1 条，`tasks_total{succeeded}=4` |
 | 案例写入异步化 | 日志顺序「已排队写入」→「任务完成」→「已存入案例库」，收尾路径不再等算向量与插库；`/healthz` 显示 `milvus+async` |
 | 测试覆盖 | `internal/` 下除 `cmd/` 外每个包都有测试；补齐 agent（prompt 注入）、app（装配降级）、config（解析矩阵）三块原先的空白 |
+| worker 指标 | API（`WORKER=false`）+ 独立 worker（`WORKER_METRICS_ADDR=:19091`）：worker 侧 `worker_tasks_total{succeeded}=1`、`active=0`；API 侧只有 HTTP 计数 |
+| 跨进程追踪 | 客户端带固定 `traceparent` → API 的 `http` 行与 worker 的 `task.done`/`span.end` 行 trace_id 完全一致，worker 的 `parent_span_id` 指回 API 段 |
 
 Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保留 bug 供复跑）。
 
@@ -357,6 +392,9 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
   换 embedder 后旧集合维度不兼容，删集合或换 `CASE_COLLECTION`。
 - `D:/Cache/go-mod` 里 `segmentio/asm@v1.2.1` 曾是残缺副本，处理方式见 2026-11-27.md。
 - MCP stdio 模式下 stdout 被协议独占，日志必须走 stderr。
+- **本机 9091 端口被别的进程占着**：worker 指标端口第一次用 `:9091` 直接 bind 失败
+  （日志有「Only one usage of each socket address」），换 `:19091` 才通。
+  这个失败只告警、不影响任务执行，是故意的容错。
 - **`go install golangci-lint@latest` 在这个环境装不上**：模块解析会把传递依赖拉到
   不兼容的版本（`gobwas/glob@v1.1.0` 没有 `syntax/ast`、`protobuf@v1.36.12` 没有
   `internal/encoding/messageset`），换 `@v1.64.8` 也一样。所以 CI 里的 lint 只能
@@ -391,7 +429,10 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
 - 没有分布式追踪：只有 Request-ID + 文本日志，跨进程靠 grep。
 - **案例写入是异步的**：队列 64 条、单 worker，满了丢新的；进程被强杀时队列里
   没写完的会丢（正常退出会排空）。
-- **worker 侧没有 /metrics**：worker 不接 HTTP，只能看日志。
+- **worker 指标端口默认不开**：要设 `WORKER_METRICS_ADDR`；跨实例看总量得靠 Prometheus 聚合。
+- **追踪没有瀑布图**：只有 traceparent + span 日志，没有 OTel 的采样与批量上报；
+  要看「哪个 span 慢」得自己按 `duration_ms` 排序。
+- **日志全量写 stderr**：没有采样与分级落盘，`debug` 级别的量没压测过。
 - **Milvus 删除是逻辑删除**，`deleteCount` 会把已删除的行再匹配一次——
   任何「用 deleteCount 判断是否存在」的写法都是错的。
 - **Prometheus 文本格式不允许重复标签组合**：同一指标同名同标签出现两次，
