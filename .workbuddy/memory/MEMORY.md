@@ -392,7 +392,7 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
   换 embedder 后旧集合维度不兼容，删集合或换 `CASE_COLLECTION`。
 - `D:/Cache/go-mod` 里 `segmentio/asm@v1.2.1` 曾是残缺副本，处理方式见 2026-11-27.md。
 - MCP stdio 模式下 stdout 被协议独占，日志必须走 stderr。
-- **本机 9091 端口被别的进程占着**：worker 指标端口第一次用 `:9091` 直接 bind 失败
+- **9091 被 compose 里的 Milvus 占着**（`docker-compose.yml` 里 `9091:9091` 给 Milvus 的健康检查/指标）：worker 指标端口第一次用 `:9091` 直接 bind 失败
   （日志有「Only one usage of each socket address」），换 `:19091` 才通。
   这个失败只告警、不影响任务执行，是故意的容错。
 - **`go install golangci-lint@latest` 在这个环境装不上**：模块解析会把传递依赖拉到

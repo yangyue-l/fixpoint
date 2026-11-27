@@ -51,7 +51,7 @@ server.exe × N（WORKER=false，无状态）      worker.exe × M（纯执行�
 
 ### 指标
 
-API 实例（`:8787/metrics`）与 worker（`WORKER_METRICS_ADDR`，如 `:9091`）各暴露一份。
+API 实例（`:8787/metrics`）与 worker（`WORKER_METRICS_ADDR`，如 `:19091`）各暴露一份。**别用 9091**：compose 里 Milvus 已经占了它（见 `docker-compose.yml`），worker 会 bind 失败。
 
 | 指标 | 类型 | 含义 |
 |---|---|---|

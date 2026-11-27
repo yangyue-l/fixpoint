@@ -145,7 +145,7 @@ go test ./... -count=1
 | `missing go.sum entry` / `cannot find module providing package` | 模块缓存解压出了空目录。删掉 `D:/Cache/go-mod/<module>@<ver>` 再 `go mod download <module>` |
 | `go mod tidy` 报错（segmentio 测试依赖） | 用 `go mod tidy` 前先备份 `go.mod`/`go.sum`；实在不行就逐个 `go get <pkg>` |
 | `go install golangci-lint@...` 失败 | 这个环境的模块解析会把传递依赖拉到不兼容版本。CI 里用的是预编译二进制，不受影响 |
-| 9091 端口 bind 失败 | 本机有别的进程占着。worker 指标端口换个号（如 `:19091`），失败只告警不影响执行 |
+| worker 指标端口 bind 失败 | 9091 被 compose 里的 Milvus 占了（它用 9091 暴露自己的指标）。换个号，如 `:19091`。失败只告警，不影响任务执行 |
 | MCP 客户端解析失败 | stdout 被 JSON-RPC 独占，任何 `fmt.Print` 都会污染协议流。日志一律 `log`/`slog`（stderr） |
 | 案例召回突然失效 | 宿主机 Ollama 没起（`ollama serve`）。它不在 compose 里 |
 | 换 embedder 后写入全失败 | 向量维度不匹配。启动时 `checkDim` 会拦，改 `CASE_COLLECTION` 或删集合 |

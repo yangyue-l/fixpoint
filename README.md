@@ -311,7 +311,7 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 | `RABBITMQ_URL` | 空 | 为空则任务队列退化为进程内（重启丢任务） |
 | `QUEUE_NAME` | `codebug.tasks` | 主队列名；死信队列自动为 `<队列名>.dlq` |
 | `WORKER` | `true` | 本实例是否消费队列；纯 API 实例设 `false` |
-| `WORKER_METRICS_ADDR` | 空 | worker 的只读指标端口（如 `:9091`）；为空不监听 |
+| `WORKER_METRICS_ADDR` | 空 | worker 的只读指标端口（如 `:19091`，注意 9091 被 Milvus 占了）；为空不监听 |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `LOG_FORMAT` | `json` | `json`（给采集端）或 `text`（本地人读） |
 | `API_KEYS` | 空 | `name:secret[:rpm[:task_rpm]]`，逗号分隔；为空则不鉴权（启动告警）。**同名多条 = 轮换过渡期**（配额须一致） |
