@@ -34,12 +34,16 @@ func main() {
 	// 和 HTTP 服务、CLI 共用执行内核：仓库锁 + 历史案例召回都在里面。
 	// 编辑器里点一次修复，和后台 worker 抢的是同一把锁。
 	k := app.BuildKernel(ctx, cfg)
-	defer k.Close()
 
 	server := mcpserver.New(k.Fixer)
 	log.Printf("[codebug] MCP server 就绪 | model=%s | base=%s", cfg.Model, cfg.BaseURL)
 
-	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil {
-		log.Fatalf("[codebug] 服务退出: %v", err)
+	runErr := server.Run(ctx, &mcp.StdioTransport{})
+
+	// 先关内核再报错退出：log.Fatal 会跳过 defer，
+	// 而 Close 要把案例库的异步写队列排空。
+	k.Close()
+	if runErr != nil {
+		log.Fatalf("[codebug] 服务退出: %v", runErr)
 	}
 }

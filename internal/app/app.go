@@ -328,7 +328,10 @@ func buildCases(ctx context.Context, cfg config.Config, out *config.Config) case
 	}
 	log.Printf("已连接 Milvus %s（集合 %s，向量 %s dim=%d，topK=%d，阈值 %.2f）",
 		cfg.MilvusAddr, cfg.CaseCollection, emb.Name(), emb.Dim(), cfg.CaseTopK, out.CaseMinScore)
-	return m
+
+	// 写入排队：算向量（本地模型几百毫秒）+ 插 Milvus 不该挂在任务收尾上。
+	// 召回仍是同步的——任务开工前就要结果。
+	return cases.NewAsync(m, cases.AsyncOptions{})
 }
 
 // buildEmbedder 按 EMBEDDER 选择向量实现。

@@ -230,7 +230,9 @@ func (f *Fixer) saveCase(ctx context.Context, req Request, rep *agent.Report) {
 		log.Printf("[%s] 写入案例库失败（忽略）: %v", f.cfg.InstanceID, err)
 		return
 	}
-	log.Printf("[%s] 案例 %s 已存入案例库", f.cfg.InstanceID, req.CaseID)
+	// 这里只代表「入队成功」：真正的写入在 cases.Async 的 worker 里，
+	// 由它打「已存入」的日志。写早了会让人以为案例已经能召回了。
+	log.Printf("[%s] 案例 %s 已排队写入案例库", f.cfg.InstanceID, req.CaseID)
 }
 
 // acquireRepoLock 抢仓库级分布式锁，抢不到就在 cfg.RepoLockWait 内排队。

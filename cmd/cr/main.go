@@ -36,20 +36,25 @@ func main() {
 	defer stop()
 
 	k := app.BuildKernel(ctx, cfg)
-	defer k.Close()
 
+	code := 0
 	switch os.Args[1] {
 	case "fix":
-		os.Exit(runFix(ctx, k.Fixer, os.Args[2:]))
+		code = runFix(ctx, k.Fixer, os.Args[2:])
 	case "verify":
-		os.Exit(runVerify(ctx, k.Fixer, os.Args[2:]))
+		code = runVerify(ctx, k.Fixer, os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 	default:
 		fmt.Fprintf(os.Stderr, "未知命令: %s\n\n", os.Args[1])
 		usage()
-		os.Exit(2)
+		code = 2
 	}
+
+	// 必须在 os.Exit 之前显式关闭：os.Exit 不跑 defer，
+	// 而 Close 会把案例库的异步写队列排空——否则 CLI 修好的案例就白修了。
+	k.Close()
+	os.Exit(code)
 }
 
 func runFix(ctx context.Context, fixer *runner.Fixer, args []string) int {
