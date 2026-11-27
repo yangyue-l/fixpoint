@@ -240,9 +240,16 @@ func buildUserPrompt(problem string, hints []Hint) string {
 }
 
 // clip 截断单个事件内容，避免一次工具输出就把 SSE 流和数据库撑爆。
+//
+// 按字节截断时往回退到 UTF-8 字符边界：硬切会产出非法 UTF-8，
+// 而那段内容会原样发给模型或写进 SSE——乱码既浪费 token，也可能被当成代码。
 func clip(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + "...(已截断)"
+	cut := max
+	for cut > 0 && (s[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return s[:cut] + "...(已截断)"
 }
