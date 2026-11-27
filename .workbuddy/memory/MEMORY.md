@@ -253,6 +253,21 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
 - 实测：日志顺序「已排队写入」→「任务完成」→「已存入案例库」，
   收尾路径不再等算向量与插库；`/healthz` 的 cases 显示 `milvus+async`。
 
+## 十期 补齐测试空白（agent / app / config）
+
+之前 `internal/agent`、`internal/app`、`internal/config` 三个包一个测试都没有，
+而它们恰好是最容易静默出错的地方：决定 prompt 塞什么、没配中间件时退化成什么、
+配错了怎么解析。
+
+- **agent**：`buildUserPrompt` 四条分支（无案例时不出现案例小节、有案例时带
+  「不要照抄」和顺序、空字段不留空小节、超长截断）。写用例时发现 `clip` 按字节
+  硬切会劈开多字节字符，产出非法 UTF-8 进 prompt/SSE/库——已改成回退到字符边界。
+- **app**：密钥装配三分支、embedder 选择与未知值报错、四个组件在无 Redis 时
+  全部退化为 local、无 Milvus 返回空实现而非 nil、无 DSN 退化内存。
+- **config**：整数/布尔/小数解析矩阵（重点是**非法输入回落默认值**，布尔写错
+  当 false 会悄悄关开关）、`envInt` 与 `envIntAllowZero` 的区别、关键默认值
+  不许变、`.env` 不覆盖已存在的环境变量。
+
 ## 运行方式
 
 ```bash
@@ -317,6 +332,7 @@ store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_
 | 遗留 worktree | 建 worktree 后不 Close（模拟被 kill）→ 时间拨回 2 小时 → `Sweep` 后目录消失、`git worktree list` 只剩主工作区 |
 | 端到端回归 | 改动全部落地后跑一次真实修复：21s / 6 轮 succeeded，案例库重新入库 1 条，`tasks_total{succeeded}=4` |
 | 案例写入异步化 | 日志顺序「已排队写入」→「任务完成」→「已存入案例库」，收尾路径不再等算向量与插库；`/healthz` 显示 `milvus+async` |
+| 测试覆盖 | `internal/` 下除 `cmd/` 外每个包都有测试；补齐 agent（prompt 注入）、app（装配降级）、config（解析矩阵）三块原先的空白 |
 
 Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保留 bug 供复跑）。
 
