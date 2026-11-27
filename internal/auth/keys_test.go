@@ -19,9 +19,6 @@ func TestParseKeysFormats(t *testing.T) {
 	if a.Name != "svc-a" || a.RPM != 600 || a.TaskRPM != 30 {
 		t.Fatalf("第一段解析不对: %+v", a)
 	}
-	if len(a.ID) != 8 {
-		t.Fatalf("ID 应该是摘要前 8 位，实际 %q", a.ID)
-	}
 	// 只写 secret 时名字自动取摘要前缀
 	if !strings.HasPrefix(keys[1].Name, "key-") {
 		t.Fatalf("裸密钥应该自动命名，实际 %q", keys[1].Name)
@@ -34,11 +31,11 @@ func TestParseKeysFormats(t *testing.T) {
 // TestParseKeysRejectsBadInput 确认配置写错时启动就失败，而不是带着半吊子配置跑起来。
 func TestParseKeysRejectsBadInput(t *testing.T) {
 	cases := map[string]string{
-		"名字重复":   "a:k1,a:k2",
-		"段数过多":   "a:k1:10:20:30",
-		"缺少密钥":   "a:",
-		"rpm 非法": "a:k1:abc",
-		"rpm 为负": "a:k1:-5",
+		"同名但配额不一致": "a:k1:100,a:k2:200",
+		"段数过多":     "a:k1:10:20:30",
+		"缺少密钥":     "a:",
+		"rpm 非法":   "a:k1:abc",
+		"rpm 为负":   "a:k1:-5",
 	}
 	for name, raw := range cases {
 		if _, err := ParseKeys(raw); err == nil {
@@ -106,4 +103,50 @@ func TestNames(t *testing.T) {
 			t.Fatalf("名字里出现了密钥明文: %q", n)
 		}
 	}
+}
+
+// TestKeyRotation 覆盖密钥轮换的过渡期：同一个调用方挂新旧两把密钥，
+// 两把都能通过鉴权，而且算作同一个调用方。
+//
+// 这是「换 key 必须让所有客户端同时改」这个死结的唯一解法：
+// 先同时接受新旧，客户端慢慢切，切完再撤掉旧的。
+func TestKeyRotation(t *testing.T) {
+	set := New(mustKeys(t, "demo:new-secret:600:10,demo:old-secret:600:10"))
+
+	for _, secret := range []string{"new-secret", "old-secret"} {
+		k, ok := set.Lookup(secret)
+		if !ok {
+			t.Fatalf("过渡期两把密钥都该通过: %s", secret)
+		}
+		if k.Name != "demo" {
+			t.Fatalf("两把密钥应指向同一个调用方，实际 %q", k.Name)
+		}
+	}
+
+	// 调用方只有一个，密钥有两把：日志里不能把 demo 列两遍，
+	// 否则「到底有几个调用方」会被读错。
+	if got := set.Callers(); got != 1 {
+		t.Fatalf("调用方应为 1 个，实际 %d", got)
+	}
+	if got := set.Len(); got != 2 {
+		t.Fatalf("密钥应有 2 把，实际 %d", got)
+	}
+	if names := set.Names(); len(names) != 1 || names[0] != "demo" {
+		t.Fatalf("名字列表应去重，实际 %v", names)
+	}
+
+	// 撤掉旧密钥后，旧的就该失效——这是轮换的最后一步
+	after := New(mustKeys(t, "demo:new-secret:600:10"))
+	if _, ok := after.Lookup("old-secret"); ok {
+		t.Fatal("旧密钥撤掉后不该再通过")
+	}
+}
+
+func mustKeys(t *testing.T, raw string) []Key {
+	t.Helper()
+	keys, err := ParseKeys(raw)
+	if err != nil {
+		t.Fatalf("解析 %q 失败: %v", raw, err)
+	}
+	return keys
 }

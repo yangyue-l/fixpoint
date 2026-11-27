@@ -83,8 +83,9 @@ func (s *Server) rateLimitMiddleware() gin.HandlerFunc {
 			}
 		}
 
-		// 桶名用密钥摘要而不是明文，避免密钥随 Redis key 泄漏
-		allowed, wait, err := s.limiter.Allow(c.Request.Context(), scope+":"+key.ID, limit)
+		// 桶名用调用方名字：换密钥不该重置配额（轮换过渡期新旧两把密钥
+		// 指向同一个调用方，共用同一份额度）
+		allowed, wait, err := s.limiter.Allow(c.Request.Context(), scope+":"+key.Name, limit)
 		if err != nil {
 			// 限流器故障时放行并告警：可用性优先。
 			// 反过来「失败即拒绝」的话，Redis 抖一下整个 API 就全 503 了。

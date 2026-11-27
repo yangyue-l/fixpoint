@@ -290,8 +290,8 @@ func buildKeys(cfg config.Config) (*auth.Set, error) {
 		log.Println("警告：未配置 API_KEYS，/api/v1/* 对任何调用方开放，生产环境必须配置")
 		return set, nil
 	}
-	log.Printf("已启用 API Key 鉴权：%d 个调用方（%s）",
-		set.Len(), strings.Join(set.Names(), ", "))
+	log.Printf("已启用 API Key 鉴权：%d 个调用方 / %d 把密钥（%s）",
+		set.Callers(), set.Len(), strings.Join(set.Names(), ", "))
 	return set, nil
 }
 

@@ -201,7 +201,7 @@ func (s *Server) createTask(c *gin.Context) {
 
 	caller := ""
 	if key, ok := identityFrom(c); ok {
-		caller = key.ID
+		caller = key.Name
 	}
 
 	// 按调用方的并发上限：数的是「还没跑完的任务」，不是请求速率。
@@ -435,7 +435,7 @@ func (s *Server) verifyRepo(c *gin.Context) {
 
 	caller := ""
 	if key, ok := identityFrom(c); ok {
-		caller = key.ID
+		caller = key.Name
 	}
 	// 验证和修复抢的是同一批 worker，所以同样要过并发配额
 	if caller != "" && s.cfg.MaxInflightPerCaller > 0 {

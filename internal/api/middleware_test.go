@@ -55,6 +55,31 @@ func do(srv *Server, method, path, body string, headers map[string]string) *http
 	return w
 }
 
+// TestKeyRotationSharesQuota 确认轮换过渡期新旧两把密钥共用同一份额度。
+//
+// 如果限流桶按密钥摘要分桶，换 key 就等于把配额清零——轮换期间正好能刷一波，
+// 而那恰恰是最需要限流生效的时候。所以桶名用调用方名字。
+func TestKeyRotationSharesQuota(t *testing.T) {
+	srv := newAuthServer(t, "demo:new-secret:2:2,demo:old-secret:2:2", config.Config{})
+
+	hit := func(secret string) int {
+		return do(srv, "GET", "/api/v1/tasks", "", map[string]string{
+			"Authorization": "Bearer " + secret,
+		}).Code
+	}
+
+	if code := hit("new-secret"); code != http.StatusOK {
+		t.Fatalf("新密钥应通过，实际 %d", code)
+	}
+	if code := hit("old-secret"); code != http.StatusOK {
+		t.Fatalf("过渡期旧密钥也应通过，实际 %d", code)
+	}
+	// 两把密钥已经合计用掉 2 个令牌，第 3 次必须被拦
+	if code := hit("new-secret"); code != http.StatusTooManyRequests {
+		t.Fatalf("两把密钥应共用配额（第 3 次 429），实际 %d", code)
+	}
+}
+
 // TestUnauthorizedWithoutKey 确认没带密钥就是 401，且给出标准挑战头。
 func TestUnauthorizedWithoutKey(t *testing.T) {
 	srv := newAuthServer(t, "svc-a:secret-a", config.Config{RateLimitRPM: 100, TaskRateLimitRPM: 10})

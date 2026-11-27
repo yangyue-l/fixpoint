@@ -7,7 +7,7 @@
 //     顺带让「密钥长度」也不再泄漏。
 //  2. 不提前 return。命中即返回会让「第几个 key 匹配」通过耗时暴露出来，
 //     所以遍历全部候选、只累积结果。
-//  3. 日志与限流桶里只用摘要前缀，绝不出现明文密钥——日志是最容易泄漏的地方。
+//  3. 日志与限流桶里只用名字或摘要前缀，绝不出现明文密钥——日志是最容易泄漏的地方。
 package auth
 
 import (
@@ -23,9 +23,12 @@ import (
 //
 // 注意这里没有 Secret 字段：解析完就把明文丢掉，只留摘要。
 // 这样即使 Key 被打印到日志里，也不会泄漏凭据。
+//
+// 标识用 Name 而不是密钥摘要，这一点是为密钥轮换准备的：
+// 摘要会随密钥变，一旦换 key，限流桶和并发配额就会重置；
+// 而名字是稳定的，新旧两把密钥指向同一个调用方、同一份额度。
 type Key struct {
-	ID      string // 摘要前 8 位，用于日志与限流桶名
-	Name    string // 人类可读的名字
+	Name    string // 调用方标识：日志、限流桶名、并发配额都按它算
 	RPM     int    // 每分钟请求上限，0 表示用全局默认
 	TaskRPM int    // 提交任务的每分钟上限，0 表示用全局默认
 
@@ -48,16 +51,33 @@ func (s *Set) Len() int {
 	return len(s.keys)
 }
 
-// Names 返回全部调用方名字，启动日志用（不含密钥）。
+// Names 返回去重后的调用方名字，启动日志用（不含密钥）。
 func (s *Set) Names() []string {
 	if s == nil {
 		return nil
 	}
+	seen := make(map[string]struct{}, len(s.keys))
 	out := make([]string, 0, len(s.keys))
 	for _, k := range s.keys {
+		if _, ok := seen[k.Name]; ok {
+			continue // 轮换过渡期同名会有多把密钥，日志里只列一次
+		}
+		seen[k.Name] = struct{}{}
 		out = append(out, k.Name)
 	}
 	return out
+}
+
+// Callers 返回去重后的调用方数量（轮换过渡期一个调用方可能有两把密钥）。
+func (s *Set) Callers() int {
+	if s == nil {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(s.keys))
+	for _, k := range s.keys {
+		seen[k.Name] = struct{}{}
+	}
+	return len(seen)
 }
 
 // Lookup 查找密钥对应的调用方。
@@ -88,6 +108,10 @@ func (s *Set) Lookup(secret string) (Key, bool) {
 //
 // 格式：逗号分隔的 `name:secret[:rpm[:task_rpm]]`，也接受只写 secret
 // （名字自动取摘要前缀）。密钥里不能有冒号或逗号——这条写进 README。
+//
+// **同名多条是允许的**，这就是密钥轮换的过渡期：同一个调用方挂新旧两把密钥，
+// 客户端换 key 的过程中谁都不会 401。同名条目的配额必须一致，否则
+// 「同一个调用方两套限额」没法解释，只会变成事故。
 func ParseKeys(raw string) ([]Key, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -95,7 +119,7 @@ func ParseKeys(raw string) ([]Key, error) {
 	}
 
 	var out []Key
-	seen := map[string]bool{}
+	seen := make(map[string]Key)
 	for _, item := range strings.Split(raw, ",") {
 		item = strings.TrimSpace(item)
 		if item == "" {
@@ -133,22 +157,17 @@ func ParseKeys(raw string) ([]Key, error) {
 		}
 
 		digest := sha256.Sum256([]byte(secret))
-		id := hex.EncodeToString(digest[:])[:8]
 		if name == "" {
-			name = "key-" + id
+			name = "key-" + hex.EncodeToString(digest[:])[:8]
 		}
-		if seen[name] {
-			return nil, fmt.Errorf("API_KEYS 里名字 %q 重复，无法区分调用方", name)
+		if prev, ok := seen[name]; ok && (prev.RPM != rpm || prev.TaskRPM != taskRPM) {
+			return nil, fmt.Errorf(
+				"API_KEYS 里名字 %q 出现多次但配额不一致（同名多把密钥只用于轮换过渡，配额必须相同）", name)
 		}
-		seen[name] = true
 
-		out = append(out, Key{
-			ID:      id,
-			Name:    name,
-			RPM:     rpm,
-			TaskRPM: taskRPM,
-			digest:  digest,
-		})
+		k := Key{Name: name, RPM: rpm, TaskRPM: taskRPM, digest: digest}
+		seen[name] = k
+		out = append(out, k)
 	}
 	return out, nil
 }
