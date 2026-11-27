@@ -2,6 +2,9 @@
 
 模块 `github.com/liu/codebug`，Go 1.26.4，工作区 `D:/code/go_agent/code_review`。
 简历项目：gin 服务端为主体，MCP Server 与 CLI 共用同一套 agent 内核。
+技术栈：gin + eino(ADK) + gorm/MySQL + Redis；Milvus 与 RabbitMQ 为可选项（未接入）。
+Git 仓库已初始化（2026-11-27 首个提交 `feat: Redis 分布式锁 + Pub/Sub 替换进程内 Hub`），
+`.gitattributes` 统一 LF——避免 Windows 检出成 CRLF 后 `edit_file` 匹配失败。
 
 ## 不可推翻的架构铁律
 
@@ -24,14 +27,29 @@ internal/agent               eino ADK 组装、prompt、Fix 闭环、OnEvent 回
 internal/tools               5 工具(list_dir/read_file/search/edit_file/run_cmd) + guard
 internal/verify              build→vet→test，失败输出压缩
 internal/workspace           worktree 生命周期 + diff(过滤二进制)
-internal/store               接口 + MySQL + 内存双实现
+internal/store               接口 + gorm/MySQL + 内存双实现 + 真库集成测试
 internal/api                 gin 路由、SSE 推流、异步任务+并发闸门、仓库锁接入
 internal/broker              事件总线接口 + Redis Pub/Sub + 进程内降级
 internal/lock                分布式锁接口 + Redis 实现 + 进程内降级
 internal/mcpserver           官方 MCP Go SDK v1.8.0，fix_bug/verify_repo
 migrations/001_init.sql      task / task_step
 docker-compose.yml           redis:7-alpine + mysql:8.4（migration 自动执行）
+README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已知限制
 ```
+
+## 存储层：已从 database/sql 迁移到 gorm（2026-11-27）
+
+用户明确要求技术栈含 gorm，故把 `internal/store/mysql.go` 从手写 SQL 重写为 gorm。
+保持 `Store` 接口不变，内存实现未动。两个 DSN 坑在 `normalizeDSN` 里显式处理：
+
+- `ParseTime = true`：否则 DATETIME 扫不进 `time.Time`。
+- `ClientFoundRows = true`：MySQL 默认让 UPDATE 的 affected_rows 返回「真正改变的行数」，
+  值没变时为 0，会被 `RowsAffected == 0 → ErrNotFound` 误判成记录不存在。
+- `UpdateTask` 用 `Select(字段列表)`，否则 gorm 的 Updates(struct) 会跳过零值，
+  永远清不掉 error / diff。
+- 表名用 `TableName()` 钉死为 `task` / `task_step`，**不用 AutoMigrate**：
+  建表语句由 migrations/001_init.sql 显式定义，要能被 review。
+
 
 ## 二期 Redis 化（本轮完成）的关键设计
 
@@ -46,10 +64,11 @@ docker-compose.yml           redis:7-alpine + mysql:8.4（migration 自动执行
 
 ## 待办（按简历价值排序）
 
-1. **README + 架构图 + 表说明**（未开始）：简历项目门面，需含量化数据与已知限制。
-2. **RabbitMQ 异步队列**（未开始）：替换 goroutine+信号量，解决重启丢任务；
+1. **RabbitMQ 异步队列**（未开始）：替换 goroutine+信号量，解决重启丢任务；
    `api.Deps` 已预留扩展位。
-3. **Milvus 历史案例召回**（未开始）：三期，需先攒够成功样本。
+2. **Milvus 历史案例召回**（未开始）：三期，需先攒够成功样本。
+3. **鉴权与限流**（未开始）：现在 `/api/v1/*` 全裸奔，不能直接暴露公网。
+4. **Linux/macOS 适配**（未开始）：worktree、路径、命令白名单都只按 Windows 调过。
 
 ## 运行方式
 
@@ -64,11 +83,17 @@ docker compose up -d          # redis + mysql（MySQL 首次启动自动建表�
 多实例：`HTTP_ADDR=:8789 INSTANCE_ID=B ./bin/server.exe`。
 `GET /healthz` 直接暴露 `bus` / `lock` 模式，漏配 Redis 一眼可见。
 
-集成测试（打真 Redis，未设 `REDIS_ADDR` 自动跳过）：
+集成测试（未设环境变量自动跳过，保证没装中间件的机器 `go test ./...` 也全绿）：
 
 ```powershell
-$env:REDIS_ADDR="127.0.0.1:6379"; go test ./internal/broker/ ./internal/lock/ -run Integration -v
+$env:REDIS_ADDR="127.0.0.1:6379"
+go test ./internal/broker/ ./internal/lock/ -run Integration -v
+$env:MYSQL_DSN="root:codebug123@tcp(127.0.0.1:3306)/codebug?charset=utf8mb4&parseTime=true&loc=Local"
+go test ./internal/store/ -run MySQL -v
 ```
+
+store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_init.sql`——
+这样建表脚本本身也被验证，不会悄悄过期。
 
 ## 实测数据（可写简历）
 
@@ -78,10 +103,11 @@ $env:REDIS_ADDR="127.0.0.1:6379"; go test ./internal/broker/ ./internal/lock/ -r
 
 | 场景 | 结果 |
 |---|---|
-| 跨实例 SSE：任务提交给 A，SSE 连 B | 23.9s 收到 17 条事件（3 think / 7 tool_call / 7 tool_result），succeeded，6 轮，diff 2 行 |
+| 跨实例 SSE：任务提交给 A，SSE 连 B | 23.9s 收到 17 条事件（database/sql 版）；gorm 版 20.8s / 18 条事件，succeeded，6 轮，diff 2 行 |
 | 仓库锁：同一仓库并发提交到 A 与 B | B 排队 23.98s 拿到锁；两任务串行 46.7s（并行会 ~22s） |
 | 看门狗续约 | TTL=1s，持有 2.5s 后锁仍被持有，剩余 TTL 826ms |
-| MySQL 真库 | task/task_step 建表成功，任务与步骤正常落库（原「阻塞中」待办已解除） |
+| MySQL 真库 | task/task_step 建表成功，18 条步骤正常落库；`/stats` 返回 avg_steps=6、avg_elapsed_ms=20572 |
+
 
 Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保留 bug 供复跑）。
 
