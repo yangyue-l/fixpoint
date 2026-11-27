@@ -1,0 +1,81 @@
+name: CI
+
+# 只跑 Windows：这个项目目前只支持 Windows（run_cmd 走 cmd.exe 白名单、
+# worktree 路径处理、换行符都按 Windows 写的）。上 Linux 矩阵只会得到
+# 一堆与真实使用场景无关的红叉。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: build / vet / fmt / test
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod # 版本只在 go.mod 里写一次，避免两处漂移
+          cache: true
+
+      - name: gofmt
+        shell: pwsh
+        run: |
+          $diff = gofmt -l .
+          if ($diff) {
+            Write-Host "::error::以下文件未按 gofmt 格式化"
+            $diff | ForEach-Object { Write-Host "  $_" }
+            exit 1
+          }
+
+      - name: go build
+        run: go build ./...
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        # 集成测试靠环境变量判断依赖是否就绪（REDIS_ADDR / MYSQL_DSN /
+        # RABBITMQ_URL / MILVUS_ADDR / OLLAMA_URL），CI 里这些都没有，
+        # 会自动 t.Skip。单元测试必须全绿。
+        #
+        # 没开 -race：Windows 上 race detector 需要 cgo + gcc，
+        # 换来的是「装不上就整条流水线红」，不划算。本地可以手动跑。
+        run: go test ./... -count=1 -timeout 10m
+
+  lint:
+    name: golangci-lint（先跑不拦）
+    runs-on: windows-latest
+    timeout-minutes: 15
+    # 这一条暂时是「只报告不拦合并」。
+    # 原因：本机装不上 golangci-lint（这个环境的模块解析会把传递依赖拉到
+    # 不兼容的版本），也就是说这份 lint 配置没在本地验证过。
+    # 没验证过的东西不该当阻塞项——先让它跑出基线，清干净再摘掉这行。
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: latest
+          # 不写 .golangci.yml：默认那套（errcheck / govet / ineffassign /
+          # staticcheck / unused）已经够用，自定义配置在没本地验证的前提下
+          # 只会多一个猜错 schema 的失败面。
+          args: --timeout=5m
