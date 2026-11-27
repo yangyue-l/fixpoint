@@ -26,32 +26,36 @@ const (
 )
 
 // Task 是一次修复任务的完整记录。
+//
+// 同时承担三种角色：领域模型、gorm 持久化模型、HTTP 响应体。
+// 单模型是有意为之——字段一共十几个，拆成三套结构体只会多出两处转换代码；
+// 真到了字段语义要分叉的那天再拆不迟。
 type Task struct {
-	ID        string    `json:"id"`
-	RepoPath  string    `json:"repo_path"`
-	Problem   string    `json:"problem"`
-	Status    Status    `json:"status"`
-	Stage     string    `json:"stage"`
-	OK        bool      `json:"ok"`
-	Steps     int       `json:"steps"`
-	ElapsedMS int64     `json:"elapsed_ms"`
-	Model     string    `json:"model"`
-	Summary   string    `json:"summary"`
-	Diff      string    `json:"diff"`
-	Error     string    `json:"error"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID        string    `json:"id" gorm:"column:id;primaryKey;size:36"`
+	RepoPath  string    `json:"repo_path" gorm:"column:repo_path;size:512;not null"`
+	Problem   string    `json:"problem" gorm:"column:problem;type:text;not null"`
+	Status    Status    `json:"status" gorm:"column:status;type:varchar(16);not null"`
+	Stage     string    `json:"stage" gorm:"column:stage;size:16"`
+	OK        bool      `json:"ok" gorm:"column:ok"`
+	Steps     int       `json:"steps" gorm:"column:steps"`
+	ElapsedMS int64     `json:"elapsed_ms" gorm:"column:elapsed_ms"`
+	Model     string    `json:"model" gorm:"column:model;size:64"`
+	Summary   string    `json:"summary" gorm:"column:summary;type:text"`
+	Diff      string    `json:"diff" gorm:"column:diff;type:mediumtext"`
+	Error     string    `json:"error" gorm:"column:error;type:text"`
+	CreatedAt time.Time `json:"created_at" gorm:"column:created_at;autoCreateTime"`
+	UpdatedAt time.Time `json:"updated_at" gorm:"column:updated_at;autoUpdateTime"`
 }
 
 // Step 是 agent 执行过程中的一个可观测节点。
 type Step struct {
-	ID        int64     `json:"id"`
-	TaskID    string    `json:"task_id"`
-	Seq       int       `json:"seq"`
-	Kind      string    `json:"kind"`
-	ToolName  string    `json:"tool_name"`
-	Content   string    `json:"content"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        int64     `json:"id" gorm:"column:id;primaryKey;autoIncrement"`
+	TaskID    string    `json:"task_id" gorm:"column:task_id;size:36"`
+	Seq       int       `json:"seq" gorm:"column:seq"`
+	Kind      string    `json:"kind" gorm:"column:kind;size:24"`
+	ToolName  string    `json:"tool_name" gorm:"column:tool_name;size:64"`
+	Content   string    `json:"content" gorm:"column:content;type:mediumtext"`
+	CreatedAt time.Time `json:"created_at" gorm:"column:created_at;autoCreateTime"`
 }
 
 // Stats 是简历上那些量化指标的来源。
