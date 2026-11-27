@@ -25,6 +25,8 @@
 | 同一个坑反复踩 | 修成功的案例存进 Milvus，下次开工前**用本地 bge-m3 做语义召回**，相似案例注入 prompt |
 | 用户点了取消，任务还在烧 | 取消 = 改库 + 跨实例信号：排队中的拦下，正在跑的当场中止，且**不记成失败** |
 | 一个只读的验证也能拖住整个 API | `/verify` 同样投递队列：API 实例零执行，结果落库、可取消、能推 SSE |
+| 跨实例出问题只能靠时间戳猜 | 每个请求有 `X-Request-ID`，一行访问日志串起调用方/路由/耗时，`/metrics` 暴露计数与耗时 |
+| 案例修错了会一直带偏模型 | `DELETE /api/v1/cases/:id` 下架 + `CASE_RETENTION_DAYS` 保留期自动清理 |
 
 
 
@@ -198,6 +200,10 @@ migrations/         建表脚本（001 建表 / 002 调用方 / 003 任务类型
 docker-compose.yml  redis:7-alpine + mysql:8.4 + rabbitmq:4-management + milvus:2.6.5(+etcd+minio)
 ```
 
+`workspace/` 里除了 worktree 生命周期，还有 `Sweep`：进程被 kill 时 `Close`
+根本没机会执行，留下的目录和 `.git/worktrees` 注册项会让下一次 `git worktree add`
+失败，所以启动时按「目录年龄 > 1 小时」清一遍。
+
 
 ---
 
@@ -304,6 +310,7 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 | `CASE_COLLECTION` | `codebug_cases` | Milvus 集合名 |
 | `CASE_TOP_K` | `3` | 每次召回几条案例 |
 | `CASE_MIN_SCORE` | `0` | 相似度阈值；`0` 表示用 embedder 的推荐值（bge-m3 为 0.62，哈希为 0.25） |
+| `CASE_RETENTION_DAYS` | `90` | 案例保留天数，`0` 表示永不清理 |
 | `EMBEDDER` | `hashing` | 向量实现：`ollama`（本地模型）或 `hashing`（字符 n-gram 兜底） |
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | 本地 Ollama 地址 |
 | `EMBEDDING_MODEL` | `bge-m3` | 向量模型名（维度启动时实测，不写死） |
@@ -329,8 +336,10 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 | `GET` | `/api/v1/tasks/:id/events` | ✅ | **SSE 实时事件流** |
 | `POST` | `/api/v1/tasks/:id/cancel` | ✅ | 取消任务：改库 + 跨实例信号；已结束返回 409，重复取消幂等 200 |
 | `POST` | `/api/v1/verify` | ✅ | 只跑 build/vet/test，同样投递队列（202 + 任务 ID），不改任何文件 |
-| `GET` | `/api/v1/stats` | ✅ | 成功率 / 平均轮数 / 平均耗时 |
+| `DELETE` | `/api/v1/cases/:id` | ✅ | 下架一条历史案例（ID 即任务 ID）；不存在回 404，案例库未启用回 409 |
+| `GET` | `/api/v1/stats` | ✅ | 成功率 / 平均轮数 / 平均耗时 / 在跑任务数 |
 | `GET` | `/healthz` | ❌ | 健康检查 + 运行模式（探针拿不到密钥） |
+| `GET` | `/metrics` | ❌ | Prometheus 文本格式指标（HTTP 计数/耗时、任务统计、实例身份） |
 
 ```bash
 KEY='sk-demo-change-me'
@@ -356,6 +365,28 @@ SSE 事件类型：`history`（回放落库步骤）、`hint`（召回的历史�
 | `429` | 超出该调用方的令牌桶配额 | `Retry-After: <秒>`，响应体含 `retry_after_ms` |
 | `429` | 该调用方在跑的任务已达并发上限 | 响应体含 `inflight` / `max`，与限流用 `error` 文案区分 |
 | `503` | 任务投递失败（broker 不可用） | 任务已落成 `failed`，不会挂在 pending |
+
+
+### 可观测性
+
+每个请求带 `X-Request-ID`（调用方给了就沿用，没给就生成并回写），日志一行一条：
+
+```
+http GET /api/v1/tasks 200 21.998ms req=5a3501a3 caller=demo ip=127.0.0.1
+```
+
+`GET /metrics` 是手写的 Prometheus 文本格式（不引 client_golang）：
+
+```
+codebug_http_requests_total{method="GET",route="/api/v1/tasks",code="200"} 12
+codebug_http_requests_total{method="GET",route="/api/v1/tasks",code="401"} 3
+codebug_http_request_duration_seconds_count{method="GET",route="/api/v1/tasks"} 15
+codebug_tasks_total{status="succeeded"} 4
+codebug_tasks_inflight 1
+codebug_instance_info{instance="obs3",model="deepseek-v4.1-flash",worker="true",bus="redis",lock="redis",queue="rabbitmq",cancel="redis",cases="milvus"} 1
+```
+
+两个刻意的细节：标签用**路由模板**而不是真实路径（否则 `/tasks/<每个 uuid>` 各生成一条时间序列，几个调用方就能把基数撑爆，404 统一归到 `unmatched` 桶）；**耗时按 `(方法, 路由)` 聚合**，状态码只留在计数里——同一路由的 200 和 401 如果各出一条 `_sum`/`_count`，标签组合就重复了，抓取端会整批报错而不是只丢一条。
 
 
 
@@ -497,6 +528,15 @@ MCP、CLI、队列原本各调各的引擎：HTTP 那条有仓库锁和案例召
 **28. 只读操作也不该同步跑。**
 `/verify` 最长 300 秒，同步执行等于把一个只读操作压到接请求的进程上，纯 API 实例（`WORKER=false`）更是根本不该有执行能力。改成任务后，API 层连 `*agent.Engine` 都不再持有——这一层一行执行代码都没有，才谈得上「API 轻量」。改完还白捡三件事：可取消、有 SSE、结果落库可查。
 
+**29. 指标手写，不引 client_golang。**
+只有三个指标（HTTP 计数/耗时、任务统计、实例身份），引 Prometheus 客户端要多十几个传递依赖，还得接受它的全局注册表（测试之间会互相污染）。手写文本格式几十行，够用且可控。两个必须做对的地方：标签用路由模板而不是真实路径（否则 `/tasks/<每个 uuid>` 各生成一条时间序列，几个调用方就能把基数撑爆），以及耗时按 `(方法, 路由)` 聚合——同一路由的 200 和 401 如果各出一条 `_sum`/`_count`，标签组合就重复了，抓取端会整批报错而不是只丢一条。
+
+**30. 案例必须能撤，也必须有保留期。**
+案例是「下次给模型看的教材」，教错了比没有更糟：一条错误的案例会持续影响后续所有相似任务，而人只能干看着。所以既有 `DELETE /cases/:id` 下架，也有 `CASE_RETENTION_DAYS` 定期清理。实现上有个真机的坑：Milvus 的删除是逻辑删除，`deleteCount` 会把已删除的行再匹配一次——拿它当存在性判断，「重复下架」也会报成功。现在先 query 确认存在再删，query 走 Strong 一致性。
+
+**31. 遗留 worktree 靠「年龄」判定，不靠「谁在持有」。**
+进程被 kill 时 `Workspace.Close` 没机会执行，留下目录和 `.git/worktrees` 注册项。Windows 上要判断「谁持有目录」得遍历句柄表，代价远超收益；而一次修复的硬上限是 30 分钟，门槛取 1 小时就足够安全。顺序是「先读 `.git` 反查仓库，再删目录」——删完就再也读不到那个文件了。
+
 
 
 
@@ -529,6 +569,10 @@ Fixture：`D:/tmp-codebug-fixture`，折扣边界 `>` 应为 `>=`，补丁 2 行
 | **取消**（任务跑起来 10s 后点取消） | 同一秒内 worker 收到信号并中止，状态停在 `canceled`（`error=调用方取消`），未误判为 `failed`；`/healthz` 的 `cancel` 字段为 `redis` |
 | **`/verify` 异步化** | HTTP 302ms 返回 202（`kind=verify`），worker 33.1s 跑完 `succeeded`；同参数的同步版本要占住连接 30s 以上 |
 | **MCP / CLI 共用内核** | `cr verify -repo .` 启动日志可见 `仓库锁走 Redis SET NX PX` 与 `已连接 Milvus`——CLI 和 worker 抢的是同一把锁 |
+| **可观测性** | `/metrics` 输出 HTTP 计数/耗时 + 任务统计 + 实例身份；同一路由 200 与 401 的耗时合并为一行 `_count 2`，计数仍按 code 分开 |
+| **案例下架** | `DELETE /cases/<id>` → 200 `deleted:1`，Milvus 里查不到了；重复下架 → 404（第一版返回 200，被真机打脸，见「核心设计取舍 30」） |
+| **保留期清理** | 90 天前的案例被删、当天的留下；保留期配 0 时一次都不清理 |
+| **遗留 worktree** | 建 worktree 后不 Close（模拟被 kill）→ 目录时间拨回 2 小时 → `Sweep` 后目录消失且 `git worktree list` 只剩主工作区 |
 
 | **密钥不外泄** | Redis 桶名只有摘要（`codebug:rl:task:a0fccb0d`），全仓库与日志中无明文 |
 | `GET /api/v1/stats` | `{"total":3,"succeeded":3,"success_rate":1,"avg_steps":6,"avg_elapsed_ms":21546}` |
@@ -556,7 +600,7 @@ $env:OLLAMA_URL="http://127.0.0.1:11434"
 go test ./internal/cases/ -run Ollama -v
 ```
 
-覆盖的关键行为：工具越界与命令注入拒绝、CRLF 兼容、SSE 回放/实时/回查三条路径、`done` 不重复、跨实例 Pub/Sub、锁互斥/超时/取消/防误删、看门狗续约、gorm 的 NULL 列与 `clientFoundRows` 语义、建表脚本可重放（含 002/003 迁移）、队列投递/消费/背压、**断连后消息重投**、毒丸消息进死信、终态任务的幂等跳过、投递失败落成 failed、密钥解析与常量时间比对、令牌桶突发/补充/隔离、**多实例共享同一份配额**、鉴权先于限流、提交桶与读桶互不连坐、并发配额按调用方隔离且终态自动释放、向量归一化与相似度排序、低分案例被过滤、案例库故障不影响修复、**真模型的语义区分能力**、维度不匹配的启动拦截、**取消信号**（跨实例送达 / 排队窗口留存 / 重复取消幂等 / 不误判为失败）、**verify 任务走队列且不碰修复引擎**、三入口共用执行内核（锁 + 召回 + 存案例）。
+覆盖的关键行为：工具越界与命令注入拒绝、CRLF 兼容、SSE 回放/实时/回查三条路径、`done` 不重复、跨实例 Pub/Sub、锁互斥/超时/取消/防误删、看门狗续约、gorm 的 NULL 列与 `clientFoundRows` 语义、建表脚本可重放（含 002/003 迁移）、队列投递/消费/背压、**断连后消息重投**、毒丸消息进死信、终态任务的幂等跳过、投递失败落成 failed、密钥解析与常量时间比对、令牌桶突发/补充/隔离、**多实例共享同一份配额**、鉴权先于限流、提交桶与读桶互不连坐、并发配额按调用方隔离且终态自动释放、向量归一化与相似度排序、低分案例被过滤、案例库故障不影响修复、**真模型的语义区分能力**、维度不匹配的启动拦截、**取消信号**（跨实例送达 / 排队窗口留存 / 重复取消幂等 / 不误判为失败）、**verify 任务走队列且不碰修复引擎**、三入口共用执行内核（锁 + 召回 + 存案例）、**Request-ID 生成与沿用**、**指标不重复标签、404 归桶、标签转义**、**案例下架与保留期**（真 Milvus：删后不再召回、重复下架报 0）、**遗留 worktree 清理**（含「刚建的不许动」）。
 
 CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：只跑 `windows-latest`，阻塞门禁是 gofmt → build → vet → test（集成测试在 CI 里没有中间件，会自动 `t.Skip`）。`golangci-lint` 单独一个 job，暂时 `continue-on-error`——它的配置还没在本地验证过（这个环境的模块解析装不上 golangci-lint），先让它跑出基线，清干净再转阻塞。
 
@@ -573,28 +617,32 @@ CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：只跑 `windows-
 - **Pub/Sub 不保存历史**，`done` 可能丢失，靠 SSE 定时回查状态兜底（默认 10s）。所以极端情况下连接关闭最多延迟一个轮询周期。
 - **实时事件在订阅者积压时会被丢弃**（刻意的取舍），客户端重连可拿全量历史，但断连期间的实时事件不会补发。
 - **锁丢失会中止任务**，但已写进 worktree 的改动不会回滚 —— worktree 会被删除，主仓库始终零污染。
-- **Worker 被 kill 会留下孤儿 worktree**。重投的任务会新建一个 worktree 正常跑完，但被杀那次留下的临时目录和 `git worktree` 注册项要手工 `git worktree prune` 清理。
+- **孤儿 worktree 在下次启动时才清理**：`Sweep` 的门槛是「目录年龄 > 1 小时」，所以被 kill 之后要等到下一次重启、且目录够老才会被收掉；它不会去动当前进程正在用的 worktree。
 - **没有延迟重试**。任务失败直接进死信队列，不做退避重试（RabbitMQ 原生延迟需要 `delayed-message-exchange` 插件）。
 - **消息重投会让同一条 SSE 连接收到两轮事件**，`seq` 会重复。客户端按 `seq` 去重即可，服务端不做跨执行的去重。
 - **鉴权只有 API Key**。没有 OAuth / JWT / 签名，也不做密钥轮换与过期；密钥变更需要改配置重启。
 - **没配 Redis 时限流与并发配额都会退化**：限流按实例数放大，并发配额的锁只在本进程内有效。多实例部署必须配 Redis。
-- **案例库只增不删**，没有「修错了要下架」的机制，也没有容量上限。
+- **案例清理只在 worker 的消费循环里跑**：纯 API 实例（`WORKER=false`）不清理；所有实例都停着的时候也不会清理。清理间隔 6 小时。
+- **没有容量上限**：保留期只管「太老的」，不管「太多了」。案例暴涨时得靠 `CASE_TOP_K` 之外的策略。
 - **向量模型依赖宿主机上的 Ollama**。它不在 compose 里（避免重复下载 1.2GB 模型），所以本机得先 `ollama serve`；模型没起来时案例召回会降级为关闭。
 - **bge-m3 在 CPU 上跑**，一条几百字文本几百毫秒；案例量大时写入会成为瓶颈，需要换 GPU 或异步写。
 - **并发配额是软上限**：检查与建任务靠一把分布式锁包住，锁拿不到时放行（fail open），极端情况下会短暂超出。
 - **取消信号在没配 Redis 时只能取消本实例上的任务**：多实例部署下用户点了取消、任务却跑在别的实例上，这次取消会静默失效。`/healthz` 的 `cancel` 字段会显示 `local`，看到它就该补 `REDIS_ADDR`。
 - **取消与完成擦肩而过时按结果落库**：状态可能从 `canceled` 翻回 `succeeded`。宁可这样，也不丢掉一次已经跑完的真实修复。
+- **指标是每实例的**：worker 不接 HTTP，所以它没有 `/metrics`，worker 侧只能看日志。要跨实例看总量得靠 Prometheus 按实例抓取后聚合。
+- **没有分布式追踪**：只有 `X-Request-ID` + 访问日志，跨进程仍然靠 grep 同一个 ID，看不到 span 与耗时分解。
 - **golangci-lint 还没进阻塞门禁**：见「测试」一节，配置未在本地验证过，先只报告不拦合并。
 - **只支持 Windows**。worktree、路径处理、`run_cmd` 的 `cmd.exe` 白名单都按 Windows 写的；也因此没有 Dockerfile——容器跑的是 Linux 用户态，一个跑不起来的镜像只是摆设。跨平台需要一轮真正的适配。
 
 ## 路线图
 
-1. **案例库治理** —— 清理策略 + 人工下架（修错了的案例不该继续当教材）
-2. **向量写入异步化** —— 现在存在任务收尾路径上，案例多了会拖慢收尾
-3. **密钥轮换** —— 支持双密钥过渡期，避免换 key 就得重启
-4. **孤儿 worktree 自动清理** —— worker 启动时 prune 掉本仓库的失效 worktree
-5. **golangci-lint 转阻塞** —— 基线清零后摘掉 `continue-on-error`
-6. **Linux/macOS 适配** —— 路径与命令白名单的平台差异，之后才谈得上 Dockerfile
+1. **向量写入异步化** —— 现在存在任务收尾路径上，案例多了会拖慢收尾
+2. **密钥轮换** —— 支持双密钥过渡期，避免换 key 就得重启
+3. **golangci-lint 转阻塞** —— 基线清零后摘掉 `continue-on-error`
+4. **分布式追踪** —— OpenTelemetry，把 API → 队列 → worker → 模型串成一条 trace
+5. **结构化日志** —— 现在是 `log.Printf` 文本，多实例聚合时得靠正则
+6. **案例容量上限** —— 保留期之外再加条数上限
+7. **Linux/macOS 适配** —— 路径与命令白名单的平台差异，之后才谈得上 Dockerfile
 
 
 

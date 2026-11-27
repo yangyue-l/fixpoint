@@ -40,8 +40,11 @@ internal/cancel              取消信号接口 + Redis 实现 + 进程内降级
 internal/queue               任务队列接口 + RabbitMQ + 进程内降级
 internal/auth                API Key 解析 + 常量时间比对（不存明文）
 internal/ratelimit           令牌桶限流：Redis Lua 共享 / 进程内降级
-internal/cases               历史案例库：哈希向量 + Milvus REST + 空实现
-internal/api                 gin 路由、SSE 推流、任务投递、鉴权与限流中间件
+internal/cases               历史案例库：哈希/bge-m3 向量 + Milvus REST + 空实现
+                             + 下架（Delete）+ 保留期（DeleteBefore）
+internal/api                 gin 路由、SSE 推流、任务投递、鉴权与限流中间件、
+                             Request-ID / 访问日志 / 手写 /metrics
+internal/workspace           worktree 生命周期 + diff + Sweep（清理被 kill 留下的）
 internal/broker              事件总线接口 + Redis Pub/Sub + 进程内降级
 internal/lock                分布式锁接口 + Redis 实现 + 进程内降级
 internal/mcpserver           官方 MCP Go SDK v1.8.0，fix_bug/verify_repo
@@ -111,15 +114,13 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
 
 ## 待办（按简历价值排序）
 
-1. **案例库治理**（未开始）：只增不删，也没有「案例修错了要下架」的机制。
-2. **向量写入异步化**（未开始）：现在存在任务收尾路径上，案例多了会拖慢收尾。
-3. **密钥轮换**（未开始）：支持双密钥过渡，避免换 key 就得重启。
-4. **孤儿 worktree 清理**（未开始）：worker 被 kill 会留下 worktree，
-   可在启动时对本仓库 `git worktree prune`。
-5. **golangci-lint 转阻塞**（未开始）：配置还没在本地验证过，见「环境坑」。
-6. **Linux/macOS 适配**（未开始）：只按 Windows 调过；跨平台之后才谈得上 Dockerfile。
-7. **请求日志 / Request-ID / metrics**（未开始）：现在只有 gin 默认的 debug 输出，
-   多实例下排查一次跨实例请求要靠 `INSTANCE_ID` 手工对日志。
+1. **向量写入异步化**（未开始）：现在存在任务收尾路径上，案例多了会拖慢收尾。
+2. **密钥轮换**（未开始）：支持双密钥过渡，避免换 key 就得重启。
+3. **golangci-lint 转阻塞**（未开始）：配置还没在本地验证过，见「环境坑」。
+4. **分布式追踪**（未开始）：现在只有 Request-ID + 文本日志，跨进程靠 grep。
+5. **结构化日志**（未开始）：`log.Printf` 文本，多实例聚合要靠正则。
+6. **案例容量上限**（未开始）：保留期只管「太老的」，不管「太多了」。
+7. **Linux/macOS 适配**（未开始）：只按 Windows 调过；跨平台之后才谈得上 Dockerfile。
 
 ## 五期 并发上限 + 案例召回（本轮完成）
 
@@ -190,6 +191,40 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
   终态落库逻辑（两条路径各写一遍，迟早出现「一种任务忘了写 stage」）。
 - 顺手删掉 API 层的 `*agent.Engine`：最后一项同步执行搬走后，这层一行执行代码都没有。
 
+## 七期 可观测性 + 遗留清理 + 案例治理（本轮完成）
+
+**可观测性（internal/api/metrics.go + observe.go）**
+- Request-ID：`X-Request-ID` 有就沿用、没有就生成 8 位并回写。沿用是为了让前端
+  上报的错误和后端日志对上。
+- 访问日志放最外层（Recovery 之后、鉴权之前），所以 401/429/404 也记录——
+  只记成功请求的话，「谁在被刷」永远查不出来。日志里 `caller=-` 就是未认证。
+- `/metrics` 手写 Prometheus 文本格式，不引 client_golang（少十几个依赖，
+  也不用接受它的全局注册表）。两个必须做对的地方：
+  1. **标签用路由模板（gin FullPath），不是真实路径**。真实路径会让
+     `/tasks/<每个 uuid>` 各生成一条时间序列；404 统一归 `unmatched` 桶。
+  2. **耗时按 (方法, 路由) 聚合，状态码只留在计数里**。第一版把两者存同一个
+     map（键里带 code），结果同路由 200+401 会出两行标签完全相同的 `_sum`/`_count`。
+     Prometheus 文本格式不允许重复标签组合，抓取端会**整批报错**而不是丢一条。
+     实测 /metrics 时发现的，已单独一个 fix 提交。
+- `/healthz` 与 `/metrics` 自己不进日志也不计数，否则探针会淹掉真实请求。
+- `store.Stats` 加了 `Inflight`（pending + running）：`Total` 只算已结束的任务，
+  减不出「现在有多少活在跑」。
+
+**遗留 worktree 清理（workspace.Sweep）**
+- 判据用「目录年龄 > 1 小时」而不是「谁在持有」：Windows 上判断持有要遍历句柄表，
+  代价远超收益；一次修复硬上限 30 分钟，1 小时门槛足够安全。
+- 顺序必须「先读 .git 反查仓库，再删目录」——删完就再也读不到那个文件。
+  worktree 里的 `.git` 是文件，内容 `gitdir: <repo>/.git/worktrees/<name>`。
+- 挂在 `app.Build` 里（server 与 worker 都要做，漏一个就出现「跑久了建不了 worktree」）。
+
+**案例治理**
+- `DELETE /api/v1/cases/:id`：案例 ID 就是任务 ID。未启用案例库回 409（空实现删不掉
+  东西，回 200 是撒谎），删不存在的回 404。
+- 保留期 `CASE_RETENTION_DAYS`（默认 90，0=永不清理），runner 的 Serve 里每 6 小时一次。
+- **真机的坑**：Milvus 删除是逻辑删除，`deleteCount` 是「匹配到的行数」，
+  同一批行会被再次匹配——删第二次照样返回 1。第一版拿它当存在性判断，
+  实测「重复下架」也报成功。现在先 query 确认存在再删，query 用 Strong 一致性。
+
 ## 运行方式
 
 ```bash
@@ -210,11 +245,13 @@ docker compose up -d          # redis + mysql + rabbitmq + milvus(etcd/minio)
 
 ```powershell
 $env:REDIS_ADDR="127.0.0.1:6379"
-go test ./internal/broker/ ./internal/lock/ -run Integration -v
+go test ./internal/broker/ ./internal/lock/ ./internal/cancel/ -run Integration -v
 $env:MYSQL_DSN="root:codebug123@tcp(127.0.0.1:3306)/codebug?charset=utf8mb4&parseTime=true&loc=Local"
 go test ./internal/store/ -run MySQL -v
 $env:RABBITMQ_URL="amqp://codebug:codebug123@127.0.0.1:5672/"
 go test ./internal/queue/ -run Integration -v
+$env:MILVUS_ADDR="127.0.0.1:19530"
+go test ./internal/cases/ -run Milvus -v
 ```
 
 store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_init.sql`——
@@ -246,6 +283,11 @@ store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_
 | 取消 | 任务跑起来 10s 后点取消 → 同一秒内 worker 收到信号中止，状态停在 canceled（`error=调用方取消`），未误判为 failed；`/healthz.cancel=redis` |
 | /verify 异步化 | HTTP 302ms 返回 202（`kind=verify`），worker 33.1s 跑完 succeeded；同步版要占住连接 30s+ |
 | MCP/CLI 共用内核 | `cr verify -repo .` 启动日志出现「仓库锁走 Redis SET NX PX」「已连接 Milvus」——和 worker 抢同一把锁 |
+| 可观测性 | `/metrics` 输出 HTTP 计数/耗时 + 任务统计 + 实例身份；同路由 200+401 的耗时合并成一行 `_count 2`，计数仍按 code 分开 |
+| 案例下架 | `DELETE /cases/<id>` → 200 `deleted:1`，Milvus 查不到；重复下架 → 404（第一版返回 200，被真机打脸） |
+| 保留期清理 | 90 天前的案例被删、当天的留下；保留期配 0 时一次都不清理 |
+| 遗留 worktree | 建 worktree 后不 Close（模拟被 kill）→ 时间拨回 2 小时 → `Sweep` 后目录消失、`git worktree list` 只剩主工作区 |
+| 端到端回归 | 改动全部落地后跑一次真实修复：21s / 6 轮 succeeded，案例库重新入库 1 条，`tasks_total{succeeded}=4` |
 
 Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保留 bug 供复跑）。
 
@@ -298,4 +340,12 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
 - 取消与完成擦肩而过时按结果落库，状态可能从 canceled 翻回 succeeded。
 - golangci-lint 还没进阻塞门禁（CI 里 `continue-on-error`），配置未在本地验证过。
 - 只支持 Windows，因此没有 Dockerfile。
+- 孤儿 worktree 只在**下次启动**时清理（门槛 1 小时），不会动当前进程正在用的。
+- 案例清理只在 worker 的消费循环里跑，纯 API 实例不清理；也没有「条数上限」。
+- 指标是每实例的：worker 不接 HTTP，没有 `/metrics`，只能看日志。
+- 没有分布式追踪：只有 Request-ID + 文本日志，跨进程靠 grep。
+- **Milvus 删除是逻辑删除**，`deleteCount` 会把已删除的行再匹配一次——
+  任何「用 deleteCount 判断是否存在」的写法都是错的。
+- **Prometheus 文本格式不允许重复标签组合**：同一指标同名同标签出现两次，
+  抓取端整批报错。耗时这类多状态码共享的指标必须单独聚合。
 
