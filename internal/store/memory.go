@@ -101,6 +101,22 @@ func (m *Memory) ListSteps(_ context.Context, taskID string) ([]*Step, error) {
 	return out, nil
 }
 
+// CountInflight 实现 Store。
+func (m *Memory) CountInflight(_ context.Context, caller string) (int, error) {
+	if caller == "" {
+		return 0, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, t := range m.tasks {
+		if t.Caller == caller && (t.Status == StatusPending || t.Status == StatusRunning) {
+			n++
+		}
+	}
+	return n, nil
+}
+
 func (m *Memory) Stats(_ context.Context) (*Stats, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

@@ -5,8 +5,11 @@
 package api
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -34,19 +37,22 @@ type Deps struct {
 
 	Keys    *auth.Set         // 为空表示不启用鉴权
 	Limiter ratelimit.Limiter // 为空则退化为进程内限流
+	// CaseMode 是历史案例库的实现名（off / milvus），仅用于 /healthz 展示。
+	CaseMode string
 }
 
 // Server 聚合 API 所需的全部依赖。
 type Server struct {
-	engine  *agent.Engine
-	store   store.Store
-	bus     broker.Bus
-	locker  lock.Locker
-	queue   queue.Queue
-	keys    *auth.Set
-	limiter ratelimit.Limiter
-	worker  bool
-	cfg     config.Config
+	engine   *agent.Engine
+	store    store.Store
+	bus      broker.Bus
+	locker   lock.Locker
+	queue    queue.Queue
+	keys     *auth.Set
+	limiter  ratelimit.Limiter
+	caseMode string
+	worker   bool
+	cfg      config.Config
 }
 
 // New 构造 API 服务。
@@ -69,16 +75,20 @@ func New(engine *agent.Engine, cfg config.Config, d Deps) *Server {
 	if d.Keys == nil {
 		d.Keys = auth.New(nil)
 	}
+	if d.CaseMode == "" {
+		d.CaseMode = "off"
+	}
 	return &Server{
-		engine:  engine,
-		store:   d.Store,
-		bus:     d.Bus,
-		locker:  d.Locker,
-		queue:   d.Queue,
-		keys:    d.Keys,
-		limiter: d.Limiter,
-		worker:  cfg.Worker,
-		cfg:     cfg,
+		engine:   engine,
+		store:    d.Store,
+		bus:      d.Bus,
+		locker:   d.Locker,
+		queue:    d.Queue,
+		keys:     d.Keys,
+		limiter:  d.Limiter,
+		caseMode: d.CaseMode,
+		worker:   cfg.Worker,
+		cfg:      cfg,
 	}
 }
 
@@ -100,7 +110,10 @@ func (s *Server) Router() *gin.Engine {
 			"queue":     s.queue.Mode(),
 			"ratelimit": s.limiter.Mode(),
 			"auth":      s.keys.Len() > 0,
+			"cases":     s.caseMode,
 			"worker":    s.worker,
+			// 并发配额，0 表示不限
+			"max_inflight": s.cfg.MaxInflightPerCaller,
 		})
 	})
 
@@ -139,12 +152,27 @@ func (s *Server) createTask(c *gin.Context) {
 		return
 	}
 
+	caller := ""
+	if key, ok := identityFrom(c); ok {
+		caller = key.ID
+	}
+
+	// 按调用方的并发上限：数的是「还没跑完的任务」，不是请求速率。
+	// 这两者是不同的约束——限流管住入口速度，这里管住同时在跑的量。
+	if caller != "" && s.cfg.MaxInflightPerCaller > 0 {
+		if resp, ok := s.admit(c, caller); !ok {
+			c.JSON(resp.code, resp.body)
+			return
+		}
+	}
+
 	task := &store.Task{
 		ID:       newID(),
 		RepoPath: req.Repo,
 		Problem:  req.Problem,
 		Status:   store.StatusPending,
 		Model:    s.cfg.Model,
+		Caller:   caller,
 	}
 	if err := s.store.CreateTask(c.Request.Context(), task); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -173,6 +201,49 @@ func (s *Server) createTask(c *gin.Context) {
 		"status": task.Status,
 		"events": fmt.Sprintf("/api/v1/tasks/%s/events", task.ID),
 	})
+}
+
+// admit 检查调用方是否还能再提交一个任务。
+//
+// 「查计数 + 建任务」不是原子的：并发提交时两个请求都会读到 limit-1，双双通过。
+// 所以用一把短命的分布式锁把这段包起来——复用仓库锁那套基础设施，
+// 不必为此引入事务或额外的计数表。
+//
+// 锁拿不到时放行并告警：和限流器一样的取舍，可用性优先。
+func (s *Server) admit(c *gin.Context, caller string) (errResp, bool) {
+	ctx := c.Request.Context()
+	limit := s.cfg.MaxInflightPerCaller
+
+	h, err := s.locker.AcquireWait(ctx, "admit:"+caller, 5*time.Second, 2*time.Second)
+	if err != nil {
+		log.Printf("并发配额检查拿不到锁，本次放行: %v", err)
+		return errResp{}, true
+	}
+	defer func() { _ = h.Release(context.Background()) }()
+
+	n, err := s.store.CountInflight(ctx, caller)
+	if err != nil {
+		log.Printf("统计在跑任务数失败，本次放行: %v", err)
+		return errResp{}, true
+	}
+	if n >= limit {
+		return errResp{
+			code: http.StatusTooManyRequests,
+			body: gin.H{
+				"error":          "该调用方在跑的任务数已达上限",
+				"inflight":       n,
+				"max":            limit,
+				"retry_after_ms": 5000,
+			},
+		}, false
+	}
+	return errResp{}, true
+}
+
+// errResp 是拒绝提交时的响应。
+type errResp struct {
+	code int
+	body gin.H
 }
 
 func (s *Server) getTask(c *gin.Context) {

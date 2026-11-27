@@ -1,0 +1,310 @@
+package cases
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// Milvus 用 Milvus 存案例向量，按内积（向量已归一化，等价余弦）召回。
+//
+// 为什么不引官方 gRPC SDK：Milvus 2.4+ 的 proxy 同时提供 RESTful 接口，
+// 这套需求（建集合 / 插入 / 检索）用 HTTP + JSON 就够了。
+// 少引 SDK 意味着少几十个传递依赖（grpc、protobuf、gogo…），
+// 编译更快、升级面更小——这个项目的依赖面已经够大了。
+//
+// 集合结构刻意扁平：一条案例一行，标量字段 + 一个向量。
+// 不拆「案例 → 多个代码片段」，因为召回单位就是「一次修复」。
+type Milvus struct {
+	baseURL string // 形如 http://127.0.0.1:19530
+	coll    string
+	dim     int
+	emb     Embedder
+	http    *http.Client
+}
+
+// MilvusOptions 是构造参数。
+type MilvusOptions struct {
+	Addr       string // 形如 127.0.0.1:19530，多个用逗号分隔（取第一个）
+	Collection string
+	Timeout    time.Duration
+}
+
+// outputFields 是召回时一并返回的标量字段。
+var outputFields = []string{"repo", "problem", "summary", "diff", "steps", "elapsed_ms", "created_at"}
+
+// NewMilvus 连接 Milvus 并确保集合与索引就绪。
+func NewMilvus(ctx context.Context, opt MilvusOptions, emb Embedder) (*Milvus, error) {
+	if opt.Addr == "" {
+		return nil, errors.New("Milvus 地址为空")
+	}
+	if opt.Collection == "" {
+		opt.Collection = "codebug_cases"
+	}
+	if opt.Timeout <= 0 {
+		opt.Timeout = 10 * time.Second
+	}
+
+	addr := strings.TrimSpace(strings.Split(opt.Addr, ",")[0])
+	if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
+		addr = "http://" + addr
+	}
+
+	m := &Milvus{
+		baseURL: strings.TrimRight(addr, "/"),
+		coll:    opt.Collection,
+		dim:     emb.Dim(),
+		emb:     emb,
+		http:    &http.Client{Timeout: opt.Timeout},
+	}
+	if err := m.ensure(ctx); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// Mode 实现 Store。
+func (m *Milvus) Mode() string { return "milvus" }
+
+// Close 实现 Store。REST 实现没有长连接，无事可做。
+func (m *Milvus) Close() error { return nil }
+
+// ensure 建集合、建索引、加载。三步都幂等：
+// 多实例同时启动时谁先跑谁建，后来者复用（重复创建的报错直接忽略）。
+func (m *Milvus) ensure(ctx context.Context) error {
+	var has struct {
+		Has bool `json:"has"`
+	}
+	if err := m.post(ctx, "/v2/vectordb/collections/has",
+		map[string]any{"collectionName": m.coll}, &has); err != nil {
+		return fmt.Errorf("检查集合 %s 失败: %w", m.coll, err)
+	}
+
+	if !has.Has {
+		payload := map[string]any{
+			"collectionName": m.coll,
+			"schema": map[string]any{
+				"autoId":             false,
+				"enableDynamicField": false,
+				"fields":             m.fields(),
+			},
+			// HNSW 而不是 IVF：案例库量级小，IVF 的聚类在样本少时召回很差
+			"indexParams": []map[string]any{{
+				"fieldName":  "vector",
+				"indexName":  "vector_idx",
+				"metricType": "IP",
+				"indexType":  "HNSW",
+				"params":     map[string]string{"M": "16", "efConstruction": "200"},
+			}},
+		}
+		if err := m.post(ctx, "/v2/vectordb/collections/create", payload, nil); err != nil {
+			if !isAlreadyExists(err) {
+				return fmt.Errorf("创建集合 %s 失败: %w", m.coll, err)
+			}
+		}
+	}
+
+	// 加载幂等，每次启动都调，省得处理「已加载 / 未加载」两种状态
+	if err := m.post(ctx, "/v2/vectordb/collections/load",
+		map[string]any{"collectionName": m.coll}, nil); err != nil {
+		return fmt.Errorf("加载集合 %s 失败: %w", m.coll, err)
+	}
+	return nil
+}
+
+// fields 描述集合结构。max_length 是字节上限，中文一个字 3 字节，
+// 所以 8192 大约能放 2700 个汉字，对案例摘要足够。
+func (m *Milvus) fields() []map[string]any {
+	str := func(name string, maxLen string) map[string]any {
+		return map[string]any{
+			"fieldName":         name,
+			"dataType":          "VarChar",
+			"elementTypeParams": map[string]string{"max_length": maxLen},
+		}
+	}
+	num := func(name string) map[string]any {
+		return map[string]any{"fieldName": name, "dataType": "Int64"}
+	}
+
+	primary := str("id", "64")
+	primary["isPrimary"] = true
+
+	return []map[string]any{
+		primary,
+		str("repo", "512"),
+		str("problem", "8192"),
+		str("summary", "8192"),
+		str("diff", "16384"),
+		num("steps"),
+		num("elapsed_ms"),
+		num("created_at"),
+		{
+			"fieldName":         "vector",
+			"dataType":          "FloatVector",
+			"elementTypeParams": map[string]string{"dim": fmt.Sprint(m.dim)},
+		},
+	}
+}
+
+// Add 实现 Store。
+func (m *Milvus) Add(ctx context.Context, c Case) error {
+	if c.ID == "" {
+		return errors.New("案例缺少 ID")
+	}
+	if c.CreatedAt == 0 {
+		c.CreatedAt = time.Now().Unix()
+	}
+
+	row := map[string]any{
+		"id":         truncate(c.ID, 60),
+		"repo":       truncate(c.Repo, maxRepo),
+		"problem":    truncate(c.Problem, maxProblem),
+		"summary":    truncate(c.Summary, maxSummary),
+		"diff":       truncate(c.Diff, maxDiff),
+		"steps":      c.Steps,
+		"elapsed_ms": c.ElapsedMS,
+		"created_at": c.CreatedAt,
+		"vector":     m.emb.Embed(c.Problem),
+	}
+	payload := map[string]any{"collectionName": m.coll, "data": []map[string]any{row}}
+	if err := m.post(ctx, "/v2/vectordb/entities/insert", payload, nil); err != nil {
+		return fmt.Errorf("写入案例失败: %w", err)
+	}
+	return nil
+}
+
+// Recall 实现 Store。
+//
+// 查询用 Strong 一致性：案例刚写完就要能被下一次召回读到。
+// 默认的 Bounded 可能让「刚修好的那条」查不到，看起来像没生效。
+func (m *Milvus) Recall(ctx context.Context, problem string, topK int) ([]Case, error) {
+	if topK <= 0 {
+		topK = 3
+	}
+
+	payload := map[string]any{
+		"collectionName": m.coll,
+		"data":           [][]float32{m.emb.Embed(problem)},
+		"annsField":      "vector",
+		"limit":          topK,
+		"outputFields":   outputFields,
+		"searchParams": map[string]any{
+			"metricType": "IP",
+			"params":     map[string]string{"ef": "64"},
+		},
+		"consistencyLevel": "Strong",
+	}
+
+	var hits []map[string]any
+	if err := m.post(ctx, "/v2/vectordb/entities/search", payload, &hits); err != nil {
+		return nil, fmt.Errorf("召回案例失败: %w", err)
+	}
+	return parseHits(hits), nil
+}
+
+// parseHits 把 REST 返回的命中解析成 Case。
+//
+// 字段可能平铺在命中项上，也可能包在 entity 子对象里（不同小版本有差异），
+// 两种都兼容——这类差异不值得让上层知道。
+func parseHits(hits []map[string]any) []Case {
+	out := make([]Case, 0, len(hits))
+	for _, h := range hits {
+		fields := h
+		if entity, ok := h["entity"].(map[string]any); ok && len(entity) > 0 {
+			fields = entity
+		}
+		c := Case{}
+		if id, ok := h["id"].(string); ok {
+			c.ID = id
+		} else if id, ok := fields["id"].(string); ok {
+			c.ID = id
+		}
+		if d, ok := h["distance"].(float64); ok {
+			c.Score = float32(d)
+		}
+		c.Repo, _ = fields["repo"].(string)
+		c.Problem, _ = fields["problem"].(string)
+		c.Summary, _ = fields["summary"].(string)
+		c.Diff, _ = fields["diff"].(string)
+		if v, ok := fields["steps"].(float64); ok {
+			c.Steps = int(v)
+		}
+		if v, ok := fields["elapsed_ms"].(float64); ok {
+			c.ElapsedMS = int64(v)
+		}
+		if v, ok := fields["created_at"].(float64); ok {
+			c.CreatedAt = int64(v)
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// post 调用 Milvus REST 接口，把 data 解到 out。
+func (m *Milvus) post(ctx context.Context, path string, payload any, out any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("序列化请求失败: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("构造请求失败: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := m.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("请求 %s 失败: %w", path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return fmt.Errorf("读取响应失败: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(string(raw), 300))
+	}
+
+	var env struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return fmt.Errorf("解析响应失败: %w (%s)", err, clip(string(raw), 200))
+	}
+	if env.Code != 0 {
+		return fmt.Errorf("Milvus 返回错误 code=%d: %s", env.Code, env.Message)
+	}
+	if out == nil || len(env.Data) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(env.Data, out); err != nil {
+		return fmt.Errorf("解析 data 失败: %w", err)
+	}
+	return nil
+}
+
+// isAlreadyExists 判断错误是否为「集合已存在」——并发启动时另一个实例抢先建了。
+func isAlreadyExists(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "already exist") || strings.Contains(msg, "code=65535")
+}
+
+// clip 截断错误信息，避免把整个响应体塞进日志。
+func clip(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}

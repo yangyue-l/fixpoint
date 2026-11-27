@@ -162,11 +162,11 @@ func terminal(s store.Status) bool {
 // isStepEvent 判断某类事件是否同时写入 task_step 表。
 //
 // 这里和 internal/agent 的 emit 类型有一份隐式约定：think / tool_call /
-// tool_result 会落库，done / error 是控制事件、不落库。回放游标只能按落库事件
-// 推进，否则会把控制事件也算进步骤数，导致兜底时错位重发。
+// tool_result / hint 会落库，done / error 是控制事件、不落库。
+// 回放游标只能按落库事件推进，否则会把控制事件也算进步骤数，导致兜底时错位重发。
 func isStepEvent(kind string) bool {
 	switch kind {
-	case "think", "tool_call", "tool_result":
+	case "think", "tool_call", "tool_result", "hint":
 		return true
 	default:
 		return false

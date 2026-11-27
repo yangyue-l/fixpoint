@@ -21,9 +21,23 @@ import (
 type Options struct {
 	AllowTestEdit bool
 	MaxIterations int
+	// Hints 是召回的历史相似案例，注入 prompt 作为参考。
+	// 空切片表示案例库未启用，或没召回到足够相似的案例。
+	Hints []Hint
 	// OnEvent 是执行过程的实时回调，SSE 推流和审计落库都靠它。
 	// 必须是并发安全的：它在 agent 循环里被同一 goroutine 顺序调用。
 	OnEvent func(Event)
+}
+
+// Hint 是一条历史修复案例的摘要。
+//
+// 只带「问题 + 结论 + 补丁」三样：agent 需要的是思路，不是整段历史。
+// 塞多了只会挤占上下文，还容易诱导它照抄别的仓库的补丁。
+type Hint struct {
+	Problem string
+	Summary string
+	Diff    string
+	Score   float32
 }
 
 // Event 是 agent 执行过程中的一个可观测节点。
@@ -101,7 +115,7 @@ func (e *Engine) Fix(ctx context.Context, repoRoot, problem string, opts Options
 		opts.OnEvent(ev)
 	}
 
-	iter := runner.Query(ctx, buildUserPrompt(problem))
+	iter := runner.Query(ctx, buildUserPrompt(problem, opts.Hints))
 	for {
 		ev, ok := iter.Next()
 		if !ok {
@@ -194,12 +208,31 @@ func (e *Engine) buildAgent(ctx context.Context, workDir string, maxIter int, al
 	return ag, nil
 }
 
-func buildUserPrompt(problem string) string {
+func buildUserPrompt(problem string, hints []Hint) string {
 	var sb strings.Builder
 	sb.WriteString("请修复下面这个问题。当前工作目录就是待修复的仓库根目录。\n\n")
 	sb.WriteString("## 问题描述\n")
 	sb.WriteString(strings.TrimSpace(problem))
-	sb.WriteString("\n\n## 验收要求\n")
+	sb.WriteString("\n\n")
+
+	if len(hints) > 0 {
+		sb.WriteString("## 历史相似案例（仅供参照）\n")
+		sb.WriteString("下面这些是以前修好的类似问题，可能来自**别的仓库**。\n")
+		sb.WriteString("可以参考定位思路，但不要照抄补丁——仓库不同、代码不同，照抄必然错。\n")
+		sb.WriteString("动手前必须自己读一遍当前代码确认。\n\n")
+		for i, h := range hints {
+			fmt.Fprintf(&sb, "### 案例 %d（相似度 %.2f）\n", i+1, h.Score)
+			sb.WriteString("问题：" + clip(strings.TrimSpace(h.Problem), 400) + "\n\n")
+			if s := strings.TrimSpace(h.Summary); s != "" {
+				sb.WriteString("当时的结论：" + clip(s, 400) + "\n\n")
+			}
+			if d := strings.TrimSpace(h.Diff); d != "" {
+				sb.WriteString("当时的补丁：\n```diff\n" + clip(d, 1200) + "\n```\n\n")
+			}
+		}
+	}
+
+	sb.WriteString("## 验收要求\n")
 	sb.WriteString("- go build ./... 通过\n")
 	sb.WriteString("- go test ./... 通过\n")
 	sb.WriteString("- 只改业务代码，不要动测试文件\n")

@@ -31,18 +31,21 @@ const (
 // 单模型是有意为之——字段一共十几个，拆成三套结构体只会多出两处转换代码；
 // 真到了字段语义要分叉的那天再拆不迟。
 type Task struct {
-	ID        string    `json:"id" gorm:"column:id;primaryKey;size:36"`
-	RepoPath  string    `json:"repo_path" gorm:"column:repo_path;size:512;not null"`
-	Problem   string    `json:"problem" gorm:"column:problem;type:text;not null"`
-	Status    Status    `json:"status" gorm:"column:status;type:varchar(16);not null"`
-	Stage     string    `json:"stage" gorm:"column:stage;size:16"`
-	OK        bool      `json:"ok" gorm:"column:ok"`
-	Steps     int       `json:"steps" gorm:"column:steps"`
-	ElapsedMS int64     `json:"elapsed_ms" gorm:"column:elapsed_ms"`
-	Model     string    `json:"model" gorm:"column:model;size:64"`
-	Summary   string    `json:"summary" gorm:"column:summary;type:text"`
-	Diff      string    `json:"diff" gorm:"column:diff;type:mediumtext"`
-	Error     string    `json:"error" gorm:"column:error;type:text"`
+	ID        string `json:"id" gorm:"column:id;primaryKey;size:36"`
+	RepoPath  string `json:"repo_path" gorm:"column:repo_path;size:512;not null"`
+	Problem   string `json:"problem" gorm:"column:problem;type:text;not null"`
+	Status    Status `json:"status" gorm:"column:status;type:varchar(16);not null"`
+	Stage     string `json:"stage" gorm:"column:stage;size:16"`
+	OK        bool   `json:"ok" gorm:"column:ok"`
+	Steps     int    `json:"steps" gorm:"column:steps"`
+	ElapsedMS int64  `json:"elapsed_ms" gorm:"column:elapsed_ms"`
+	Model     string `json:"model" gorm:"column:model;size:64"`
+	Summary   string `json:"summary" gorm:"column:summary;type:text"`
+	Diff      string `json:"diff" gorm:"column:diff;type:mediumtext"`
+	Error     string `json:"error" gorm:"column:error;type:text"`
+	// Caller 是提交方标识（密钥摘要前缀，不含明文）。
+	// 为空表示未启用鉴权时提交的任务，这类任务不参与并发配额计算。
+	Caller    string    `json:"caller" gorm:"column:api_key;size:64"`
 	CreatedAt time.Time `json:"created_at" gorm:"column:created_at;autoCreateTime"`
 	UpdatedAt time.Time `json:"updated_at" gorm:"column:updated_at;autoUpdateTime"`
 }
@@ -76,6 +79,9 @@ type Store interface {
 	ListTasks(ctx context.Context, limit int) ([]*Task, error)
 	AppendStep(ctx context.Context, s *Step) error
 	ListSteps(ctx context.Context, taskID string) ([]*Step, error)
+	// CountInflight 统计某调用方还没跑完的任务数（pending + running）。
+	// 用于「按调用方的并发上限」：状态一变计数自动下降，不需要显式增减。
+	CountInflight(ctx context.Context, caller string) (int, error)
 	Stats(ctx context.Context) (*Stats, error)
 	Close() error
 }

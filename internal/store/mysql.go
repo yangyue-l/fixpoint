@@ -147,7 +147,24 @@ func (m *MySQL) ListSteps(ctx context.Context, taskID string) ([]*Step, error) {
 	return out, nil
 }
 
+// CountInflight 实现 Store。
+func (m *MySQL) CountInflight(ctx context.Context, caller string) (int, error) {
+	if caller == "" {
+		return 0, nil
+	}
+	var n int64
+	err := m.db.WithContext(ctx).Model(&Task{}).
+		Where("api_key = ?", caller).
+		Where("status IN ?", []string{string(StatusPending), string(StatusRunning)}).
+		Count(&n).Error
+	if err != nil {
+		return 0, fmt.Errorf("统计调用方在跑任务数失败: %w", err)
+	}
+	return int(n), nil
+}
+
 // Stats 只统计已终态的任务，跑一半的不该参与成功率计算。
+
 func (m *MySQL) Stats(ctx context.Context) (*Stats, error) {
 	var row struct {
 		Total      int64

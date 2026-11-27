@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -61,24 +62,48 @@ func newTestStore(t *testing.T) *MySQL {
 	return st
 }
 
-// applyMigration 重放建表脚本，验证「代码里的模型」与「线上建表语句」一致。
+// applyMigration 按文件名顺序重放 migrations/*.sql，
+// 验证「代码里的模型」与「线上建表语句」一致，也验证迁移脚本本身可重放。
 func applyMigration(t *testing.T, dsn string) {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "migrations", "001_init.sql"))
-	if err != nil {
-		t.Fatalf("读取建表脚本失败: %v", err)
+	files, err := filepath.Glob(filepath.Join("..", "..", "migrations", "*.sql"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("找不到迁移脚本: %v", err)
 	}
+	sort.Strings(files)
+
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		t.Fatalf("连接测试库失败: %v", err)
 	}
 	defer func() { _ = db.Close() }()
 
-	for _, stmt := range splitSQL(string(raw)) {
-		if _, err := db.Exec(stmt); err != nil {
-			t.Fatalf("执行建表语句失败: %v\n语句: %s", err, stmt)
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatalf("读取 %s 失败: %v", f, err)
+		}
+		for _, stmt := range splitSQL(string(raw)) {
+			if _, err := db.Exec(stmt); err != nil {
+				// 002 是 ALTER，重复执行会报 duplicate column；测试库每次重建，
+				// 但同一个测试进程内会多次调用，所以这类错误直接忽略。
+				if isAlreadyApplied(err) {
+					continue
+				}
+				t.Fatalf("执行 %s 失败: %v\n语句: %s", filepath.Base(f), err, stmt)
+			}
 		}
 	}
+}
+
+// isAlreadyApplied 判断迁移语句是否因为「已经执行过」而失败。
+func isAlreadyApplied(err error) bool {
+	var me *gomysql.MySQLError
+	if errors.As(err, &me) {
+		// 1060 duplicate column / 1061 duplicate key name
+		return me.Number == 1060 || me.Number == 1061
+	}
+	return false
 }
 
 // splitSQL 去掉注释行后按分号切分。建表脚本里没有存储过程，
@@ -269,6 +294,48 @@ func TestMySQLSteps(t *testing.T) {
 	}
 	if got[1].ID >= got[2].ID {
 		t.Fatalf("同 seq 的步骤应该按 id 升序: %d vs %d", got[1].ID, got[2].ID)
+	}
+}
+
+// TestMySQLCountInflight 覆盖按调用方统计在跑任务数。
+// 用到 002 迁移加的 api_key 列与 (api_key, status) 索引。
+func TestMySQLCountInflight(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	caller := testID("caller")
+
+	tasks := []*Task{
+		{ID: testID("i1"), Caller: caller, Status: StatusPending},
+		{ID: testID("i2"), Caller: caller, Status: StatusRunning},
+		{ID: testID("i3"), Caller: caller, Status: StatusSucceeded},
+		{ID: testID("i4"), Caller: testID("other"), Status: StatusRunning},
+	}
+	for _, task := range tasks {
+		task.RepoPath, task.Problem = "D:/tmp/x", "y"
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatalf("建任务失败: %v", err)
+		}
+	}
+
+	n, err := st.CountInflight(ctx, caller)
+	if err != nil {
+		t.Fatalf("计数失败: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("应该有 2 个在跑，实际 %d", n)
+	}
+
+	// 终态化之后计数要降下来——这是「不需要显式减计数」的关键
+	got, err := st.GetTask(ctx, tasks[0].ID)
+	if err != nil {
+		t.Fatalf("查任务失败: %v", err)
+	}
+	got.Status = StatusFailed
+	if err := st.UpdateTask(ctx, got); err != nil {
+		t.Fatalf("更新失败: %v", err)
+	}
+	if n, _ := st.CountInflight(ctx, caller); n != 1 {
+		t.Fatalf("终态化后应剩 1 个，实际 %d", n)
 	}
 }
 

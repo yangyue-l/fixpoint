@@ -49,6 +49,17 @@ type Config struct {
 	// 提交任务（POST /tasks）的每分钟上限。单次任务要编译整个仓库，
 	// 和读接口不是一个量级，所以单独一个桶。
 	TaskRateLimitRPM int
+	// 每个调用方同时在跑的任务上限（pending + running）。
+	// 与限流互补：限流管入口速度，这个管同时在跑的量。0 表示不限。
+	MaxInflightPerCaller int
+
+	// —— 五期：历史案例召回 ——
+
+	MilvusAddr     string  // 为空则关闭案例库（不写也不读）
+	CaseCollection string  // Milvus 集合名
+	CaseTopK       int     // 每次召回几条
+	CaseMinScore   float64 // 相似度低于此值不注入 prompt（避免拿噪音干扰模型）
+	EmbeddingDim   int     // 哈希向量维度
 }
 
 // Load 从环境变量读取配置，缺省值面向 DeepSeek（OpenAI 兼容协议）。
@@ -78,11 +89,21 @@ func Load() Config {
 		QueueName:   env("QUEUE_NAME", "codebug.tasks"),
 		Worker:      envBool("WORKER", true),
 
-		APIKeys:          env("API_KEYS", ""),
-		RateLimitRPM:     envIntAllowZero("RATE_LIMIT_RPM", 120),
-		TaskRateLimitRPM: envIntAllowZero("TASK_RATE_LIMIT_RPM", 10),
+		APIKeys:              env("API_KEYS", ""),
+		RateLimitRPM:         envIntAllowZero("RATE_LIMIT_RPM", 120),
+		TaskRateLimitRPM:     envIntAllowZero("TASK_RATE_LIMIT_RPM", 10),
+		MaxInflightPerCaller: envIntAllowZero("MAX_INFLIGHT_PER_CALLER", 5),
+
+		MilvusAddr:     env("MILVUS_ADDR", ""),
+		CaseCollection: env("CASE_COLLECTION", "codebug_cases"),
+		CaseTopK:       envInt("CASE_TOP_K", 3),
+		CaseMinScore:   envFloat("CASE_MIN_SCORE", 0.25),
+		EmbeddingDim:   envInt("EMBEDDING_DIM", 512),
 	}
 }
+
+// CasesEnabled 表示是否启用历史案例召回。
+func (c Config) CasesEnabled() bool { return c.MilvusAddr != "" }
 
 // RedisEnabled 表示是否配置了 Redis（决定事件总线与锁用哪种实现）。
 func (c Config) RedisEnabled() bool { return c.RedisAddr != "" }
@@ -135,4 +156,14 @@ func envBool(key string, def bool) bool {
 	default:
 		return def
 	}
+}
+
+// envFloat 用于相似度阈值这类小数配置。
+func envFloat(key string, def float64) float64 {
+	if v := os.Getenv(key); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	}
+	return def
 }

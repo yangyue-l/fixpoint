@@ -17,6 +17,7 @@ import (
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/auth"
 	"github.com/liu/codebug/internal/broker"
+	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/lock"
 	"github.com/liu/codebug/internal/queue"
@@ -34,6 +35,7 @@ type App struct {
 	Queue   queue.Queue
 	Keys    *auth.Set
 	Limiter ratelimit.Limiter
+	Cases   cases.Store
 	Engine  *agent.Engine
 
 	rdb *redis.Client
@@ -72,6 +74,8 @@ func Build(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, err
 	}
 	a.Queue = q
+
+	a.Cases = buildCases(ctx, cfg)
 	return a, nil
 }
 
@@ -82,12 +86,16 @@ func (a *App) Runner() *runner.Runner {
 		Store:  a.Store,
 		Bus:    a.Bus,
 		Locker: a.Locker,
+		Cases:  a.Cases,
 		Cfg:    a.Cfg,
 	})
 }
 
 // Close 逆序释放资源。
 func (a *App) Close() {
+	if a.Cases != nil {
+		_ = a.Cases.Close()
+	}
 	if a.Queue != nil {
 		_ = a.Queue.Close()
 	}
@@ -193,4 +201,28 @@ func buildKeys(cfg config.Config) (*auth.Set, error) {
 	log.Printf("已启用 API Key 鉴权：%d 个调用方（%s）",
 		set.Len(), strings.Join(set.Names(), ", "))
 	return set, nil
+}
+
+// buildCases 组装历史案例库。
+//
+// 连不上 Milvus 不退出，只关掉召回——这是唯一一个「挂了也能照常干活」的组件：
+// 案例召回是增强，不是依赖。Redis/MySQL/RabbitMQ 挂了都必须退出，
+// 因为它们承载的是正确性（事件、状态、任务不丢），而不是提示质量。
+func buildCases(ctx context.Context, cfg config.Config) cases.Store {
+	if !cfg.CasesEnabled() {
+		log.Println("未配置 MILVUS_ADDR：历史案例召回关闭（不写也不读）")
+		return cases.Noop{}
+	}
+	emb := cases.NewHashingEmbedder(cfg.EmbeddingDim)
+	m, err := cases.NewMilvus(ctx, cases.MilvusOptions{
+		Addr:       cfg.MilvusAddr,
+		Collection: cfg.CaseCollection,
+	}, emb)
+	if err != nil {
+		log.Printf("连接 Milvus 失败，历史案例召回关闭（不影响修复）: %v", err)
+		return cases.Noop{}
+	}
+	log.Printf("已连接 Milvus %s（集合 %s，向量 %s dim=%d，topK=%d，阈值 %.2f）",
+		cfg.MilvusAddr, cfg.CaseCollection, emb.Name(), emb.Dim(), cfg.CaseTopK, cfg.CaseMinScore)
+	return m
 }

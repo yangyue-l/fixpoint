@@ -56,12 +56,13 @@ func main() {
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
 		Handler: api.New(a.Engine, cfg, api.Deps{
-			Store:   a.Store,
-			Bus:     a.Bus,
-			Locker:  a.Locker,
-			Queue:   a.Queue,
-			Keys:    a.Keys,
-			Limiter: a.Limiter,
+			Store:    a.Store,
+			Bus:      a.Bus,
+			Locker:   a.Locker,
+			Queue:    a.Queue,
+			Keys:     a.Keys,
+			Limiter:  a.Limiter,
+			CaseMode: a.Cases.Mode(),
 		}).Router(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
