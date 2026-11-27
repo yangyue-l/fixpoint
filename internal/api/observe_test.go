@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -123,6 +124,39 @@ func TestMetricsUnknownRouteBucketed(t *testing.T) {
 	}
 	if strings.Contains(body, "/nope/1") {
 		t.Fatal("真实路径不该出现在指标标签里")
+	}
+}
+
+// TestMetricsDurationMergedAcrossCodes 确认同一路由的不同状态码不会产生重复的
+// summary 行。
+//
+// Prometheus 文本格式不允许同一指标出现相同的标签组合，抓取端遇到会整批报错
+// （不是只丢一条）。耗时按 (方法, 路由) 聚合、状态码只留在计数里，才合法。
+func TestMetricsDurationMergedAcrossCodes(t *testing.T) {
+	srv := newAuthServer(t, "k:secret-abcdef:600:10", config.Config{})
+	router := srv.Router()
+
+	// 一次带密钥（200）、一次不带（401），命中同一个路由
+	router.ServeHTTP(httptest.NewRecorder(),
+		httptest.NewRequest("GET", "/api/v1/tasks", nil).WithContext(context.Background()))
+	req := httptest.NewRequest("GET", "/api/v1/tasks", nil)
+	req.Header.Set("Authorization", "Bearer secret-abcdef")
+	router.ServeHTTP(httptest.NewRecorder(), req)
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	body := w.Body.String()
+
+	line := `codebug_http_request_duration_seconds_count{method="GET",route="/api/v1/tasks"}`
+	if n := strings.Count(body, line); n != 1 {
+		t.Fatalf("同一路由的 summary 应只出现一次，实际 %d 次:\n%s", n, body)
+	}
+	if !strings.Contains(body, line+" 2") {
+		t.Fatalf("两次请求（含 401）都应计入耗时，实际:\n%s", body)
+	}
+	// 计数仍然按状态码分开，这才是排障时要看的
+	if !strings.Contains(body, `codebug_http_requests_total{method="GET",route="/api/v1/tasks",code="401"} 1`) {
+		t.Fatalf("401 应该单独计数:\n%s", body)
 	}
 }
 

@@ -23,6 +23,11 @@ import (
 type httpMetrics struct {
 	mu   sync.Mutex
 	reqs map[httpKey]*httpStat
+	// durs 单独按 (方法, 路由) 聚合，不含状态码。
+	// 不能复用 reqs：同一路由的 200 和 401 会各出一条 _sum/_count，
+	// 而 Prometheus 文本格式不允许同一指标出现重复的标签组合——
+	// 抓取端会整批报错，而不是只丢一条。
+	durs map[durKey]*durStat
 }
 
 type httpKey struct {
@@ -32,12 +37,24 @@ type httpKey struct {
 }
 
 type httpStat struct {
+	Count uint64
+}
+
+type durKey struct {
+	Method string
+	Route  string
+}
+
+type durStat struct {
 	Count    uint64
 	Duration time.Duration
 }
 
 func newHTTPMetrics() *httpMetrics {
-	return &httpMetrics{reqs: make(map[httpKey]*httpStat)}
+	return &httpMetrics{
+		reqs: make(map[httpKey]*httpStat),
+		durs: make(map[durKey]*durStat),
+	}
 }
 
 // Observe 记录一次请求。
@@ -48,6 +65,7 @@ func newHTTPMetrics() *httpMetrics {
 func (m *httpMetrics) Observe(method, route string, code int, d time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
 	k := httpKey{Method: method, Route: route, Code: code}
 	st, ok := m.reqs[k]
 	if !ok {
@@ -55,20 +73,39 @@ func (m *httpMetrics) Observe(method, route string, code int, d time.Duration) {
 		m.reqs[k] = st
 	}
 	st.Count++
-	st.Duration += d
+
+	dk := durKey{Method: method, Route: route}
+	ds, ok := m.durs[dk]
+	if !ok {
+		ds = &durStat{}
+		m.durs[dk] = ds
+	}
+	ds.Count++
+	ds.Duration += d
 }
 
 // write 输出 HTTP 指标。顺序固定，方便 diff 和肉眼比对。
 func (m *httpMetrics) write(w io.Writer) {
-	type row struct {
+	m.mu.Lock()
+	rows := make([]struct {
 		k httpKey
 		s httpStat
-	}
-
-	m.mu.Lock()
-	rows := make([]row, 0, len(m.reqs))
+	}, 0, len(m.reqs))
 	for k, st := range m.reqs {
-		rows = append(rows, row{k, *st})
+		rows = append(rows, struct {
+			k httpKey
+			s httpStat
+		}{k, *st})
+	}
+	durs := make([]struct {
+		k durKey
+		s durStat
+	}, 0, len(m.durs))
+	for k, ds := range m.durs {
+		durs = append(durs, struct {
+			k durKey
+			s durStat
+		}{k, *ds})
 	}
 	m.mu.Unlock()
 
@@ -82,6 +119,12 @@ func (m *httpMetrics) write(w io.Writer) {
 		}
 		return a.Code < b.Code
 	})
+	sort.Slice(durs, func(i, j int) bool {
+		if durs[i].k.Route != durs[j].k.Route {
+			return durs[i].k.Route < durs[j].k.Route
+		}
+		return durs[i].k.Method < durs[j].k.Method
+	})
 
 	fmt.Fprintln(w, "# HELP codebug_http_requests_total HTTP 请求总数（按方法/路由/状态码）")
 	fmt.Fprintln(w, "# TYPE codebug_http_requests_total counter")
@@ -93,7 +136,7 @@ func (m *httpMetrics) write(w io.Writer) {
 
 	fmt.Fprintln(w, "# HELP codebug_http_request_duration_seconds HTTP 请求耗时（summary）")
 	fmt.Fprintln(w, "# TYPE codebug_http_request_duration_seconds summary")
-	for _, it := range rows {
+	for _, it := range durs {
 		l := label("method", it.k.Method) + "," + label("route", it.k.Route)
 		fmt.Fprintf(w, "codebug_http_request_duration_seconds_sum{%s} %.6f\n", l, it.s.Duration.Seconds())
 		fmt.Fprintf(w, "codebug_http_request_duration_seconds_count{%s} %d\n", l, it.s.Count)
