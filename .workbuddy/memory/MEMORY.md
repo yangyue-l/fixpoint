@@ -106,9 +106,8 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
 
 ## 待办（按简历价值排序）
 
-1. **接入真正的 embedding 服务**（未开始）：现在用字符 n-gram 哈希向量，
-   召回是词面相似度不是语义。换 `cases.Embedder` 实现即可。
-2. **案例库治理**（未开始）：只增不删，也没有「案例修错了要下架」的机制。
+1. **案例库治理**（未开始）：只增不删，也没有「案例修错了要下架」的机制。
+2. **向量写入异步化**（未开始）：现在存在任务收尾路径上，案例多了会拖慢收尾。
 3. **密钥轮换**（未开始）：支持双密钥过渡，避免换 key 就得重启。
 4. **孤儿 worktree 清理**（未开始）：worker 被 kill 会留下 worktree，
    可在启动时对本仓库 `git worktree prune`。
@@ -124,16 +123,22 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
 - 与限流是两个约束：限流管入口速度，这个管同时在跑的量。
 - 迁移 `002_task_caller.sql` 已手动应用过（Docker 初始化只在首次建库时跑脚本）。
 
-**案例召回（Milvus）**
+**案例召回（Milvus + 本地 bge-m3）**
 - **不引 gRPC SDK**，直接打 REST（`http://127.0.0.1:19530/v2/vectordb/...`）。
   依赖面从十几个模块降到零，也绕开了模块缓存损坏。
-- **没有 embedding 服务**（`/v1/embeddings` 实测 404），所以用字符 2/3-gram
-  哈希向量 + L2 归一化 + 内积检索。`Embedder` 是接口，将来换实现即可。
+- **向量模型用本地 Ollama 的 bge-m3**（1024 维，宿主机跑，不在 compose 里）。
+  用本地而不是云：问题描述里带内部代码和报错栈，不该发出去。
+  没有 Ollama 时 `EMBEDDER=hashing` 用字符 n-gram 兜底。
+- `Embedder` 接口带 ctx 和 error：接上真模型后网络会失败，
+  早期签名 `Embed(text) []float32` 只能返回零向量，会让召回静默失效。
+- **维度启动时实测**，不写死 1024；`checkDim` 校验已有集合的维度，
+  换 embedder 时启动即报「请删集合或换 CASE_COLLECTION」。
+- **阈值属于 embedder**（`DefaultThreshold()`）：哈希 0.25，bge-m3 0.62。
+  实测 bge-m3 下相似 0.733、无关 0.443，阈值卡在中间。
 - 集合结构扁平：一条案例一行（id/repo/problem/summary/diff/steps/elapsed_ms/created_at/vector）。
   HNSW 索引而不是 IVF——案例量级小，IVF 聚类在样本少时召回很差。
 - 检索用 `consistencyLevel: Strong`：刚写完的案例下一次就要能召回。
 - 只存成功的修复（失败案例的「结论」本身就是错的）。
-- 相似度低于 `CASE_MIN_SCORE` 的不注入：噪音提示比没有提示更糟。
 - **Milvus 挂了只关掉召回，不退出**——这是唯一一个「挂了也能照常干活」的组件。
 - `hint` 事件既推流也落库（seq=0），否则客户端连得晚就永远看不到。
 
@@ -187,8 +192,10 @@ store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_
 | 限流（task_rpm=2） | 连提 3 次 → 202/202/429，`Retry-After: 30`、`retry_after_ms: 29724` |
 | 限流隔离 | 提交桶打满后 GET 仍 200；另一个 key 照常 202（不连坐） |
 | 并发上限（max_inflight=1） | 任务在跑时再提 → 429 `{"error":"该调用方在跑的任务数已达上限","inflight":1,"max":1}` |
-| 案例召回 | 库里 1 条时召回 1 条（0.471）；攒到 3 条后召回 2 条（最高 0.666） |
-| 案例可见性 | SSE 出现 `hint` 事件；`/tasks/:id/steps` 第一条 `seq=0 kind=hint` |
+| 案例召回 | 哈希向量：1 条时召回 1 条（0.471）；bge-m3：字面几乎不重合也召回（0.689） |
+| 语义 vs 词面 | 同一对文本：哈希 0.361 / bge-m3 0.733；bge-m3 无关问题 0.443，阈值 0.62 |
+| 案例可见性 | SSE 出现 `hint` 事件（恰好一次）；`/tasks/:id/steps` 第一条 `seq=0 kind=hint` |
+| 维度校验 | 512 维集合 + 256 维 embedder → 启动即报「请删除该集合或改用其它 CASE_COLLECTION」 |
 | 密钥不外泄 | Redis 桶名只有摘要（`codebug:rl:task:a0fccb0d`），仓库与日志无明文 |
 
 Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保留 bug 供复跑）。
@@ -209,6 +216,9 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
   处理：删掉 `D:/Cache/go-mod/<module>@<ver>` 目录后 `go mod download <module>` 重新解压。
 - Milvus 的 `collections/get_stats` 返回 `rowCount=0` 是正常的——它只统计已 seal 的段，
   刚插入的数据在 growing segment 里。要确认条数就用 search 或 query。
+- **本地向量模型在宿主机 Ollama**：`ollama serve` + `ollama pull bge-m3`（1.2GB）。
+  没起 Ollama 时 `EMBEDDER=ollama` 会让案例召回降级为关闭（日志有明确提示）。
+  换 embedder 后旧集合维度不兼容，删集合或换 `CASE_COLLECTION`。
 - `D:/Cache/go-mod` 里 `segmentio/asm@v1.2.1` 曾是残缺副本，处理方式见 2026-11-27.md。
 - MCP stdio 模式下 stdout 被协议独占，日志必须走 stderr。
 
@@ -220,8 +230,10 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
 - 没有延迟重试：任务失败直接进死信，不做退避（需 delayed-message-exchange 插件）。
 - 消息重投会让同一条 SSE 收到两轮事件、seq 重复，靠客户端去重。
 - 鉴权只有 API Key：没有 OAuth/JWT/签名，也没有密钥轮换与过期，换 key 要重启。
-- 案例召回是词面相似度（字符 n-gram），不是语义检索；换领域或换语言就召不回。
-- 案例库只增不删，没有「修错了要下架」的机制。
+- 案例库只增不删，没有下架机制，也没有容量上限。
+- 向量模型依赖宿主机 Ollama（不在 compose 里，避免重复下载 1.2GB）；
+  没起来时案例召回降级为关闭。
+- bge-m3 在 CPU 上跑，几百字文本几百毫秒；案例多了写入会成为瓶颈。
 - 并发配额是软上限：拿不到分布式锁时放行（fail open），极端情况下会短暂超出。
 - 没配 Redis 时限流按实例数放大，并发配额的锁也只在本进程内有效。
 - 锁丢失会中止任务，但已写入 worktree 的改动不会自动回滚（worktree 会被删除，主仓库无污染）。
