@@ -37,12 +37,14 @@ internal/runner              执行层：加锁→跑 agent→写结果→推事
 internal/queue               任务队列接口 + RabbitMQ + 进程内降级
 internal/auth                API Key 解析 + 常量时间比对（不存明文）
 internal/ratelimit           令牌桶限流：Redis Lua 共享 / 进程内降级
+internal/cases               历史案例库：哈希向量 + Milvus REST + 空实现
 internal/api                 gin 路由、SSE 推流、任务投递、鉴权与限流中间件
 internal/broker              事件总线接口 + Redis Pub/Sub + 进程内降级
 internal/lock                分布式锁接口 + Redis 实现 + 进程内降级
 internal/mcpserver           官方 MCP Go SDK v1.8.0，fix_bug/verify_repo
 migrations/001_init.sql      task / task_step
-docker-compose.yml           redis:7-alpine + mysql:8.4 + rabbitmq:4-management
+migrations/002_task_caller.sql  给 task 加 api_key 列 + (api_key,status) 索引
+docker-compose.yml           redis + mysql + rabbitmq + milvus(+etcd+minio)
 README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已知限制
 ```
 
@@ -104,20 +106,44 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
 
 ## 待办（按简历价值排序）
 
-1. **按调用方的并发任务上限**（未开始）：现在限的是提交速率，不是「同时在跑」；
-   需要给 task 表加调用方字段，并在 runner 侧计数。
-2. **Milvus 历史案例召回**（未开始）：需先攒够成功样本。
+1. **接入真正的 embedding 服务**（未开始）：现在用字符 n-gram 哈希向量，
+   召回是词面相似度不是语义。换 `cases.Embedder` 实现即可。
+2. **案例库治理**（未开始）：只增不删，也没有「案例修错了要下架」的机制。
 3. **密钥轮换**（未开始）：支持双密钥过渡，避免换 key 就得重启。
 4. **孤儿 worktree 清理**（未开始）：worker 被 kill 会留下 worktree，
    可在启动时对本仓库 `git worktree prune`。
 5. **Linux/macOS 适配**（未开始）：worktree、路径、命令白名单都只按 Windows 调过。
 
+## 五期 并发上限 + 案例召回（本轮完成）
+
+**并发上限（按调用方）**
+- 计数口径：库里数 `status IN (pending, running)` 且 `api_key = caller`。
+  任务一终态计数自动降，不需要显式减计数（Redis 计数器在 worker 被 kill 时会泄漏）。
+- 「查计数 + 建任务」不原子，用一把短命分布式锁（`admit:<callerID>`，TTL 5s）包住；
+  拿不到锁时 fail open 并告警。
+- 与限流是两个约束：限流管入口速度，这个管同时在跑的量。
+- 迁移 `002_task_caller.sql` 已手动应用过（Docker 初始化只在首次建库时跑脚本）。
+
+**案例召回（Milvus）**
+- **不引 gRPC SDK**，直接打 REST（`http://127.0.0.1:19530/v2/vectordb/...`）。
+  依赖面从十几个模块降到零，也绕开了模块缓存损坏。
+- **没有 embedding 服务**（`/v1/embeddings` 实测 404），所以用字符 2/3-gram
+  哈希向量 + L2 归一化 + 内积检索。`Embedder` 是接口，将来换实现即可。
+- 集合结构扁平：一条案例一行（id/repo/problem/summary/diff/steps/elapsed_ms/created_at/vector）。
+  HNSW 索引而不是 IVF——案例量级小，IVF 聚类在样本少时召回很差。
+- 检索用 `consistencyLevel: Strong`：刚写完的案例下一次就要能召回。
+- 只存成功的修复（失败案例的「结论」本身就是错的）。
+- 相似度低于 `CASE_MIN_SCORE` 的不注入：噪音提示比没有提示更糟。
+- **Milvus 挂了只关掉召回，不退出**——这是唯一一个「挂了也能照常干活」的组件。
+- `hint` 事件既推流也落库（seq=0），否则客户端连得晚就永远看不到。
+
+
 
 ## 运行方式
 
 ```bash
-docker compose up -d          # redis + mysql + rabbitmq（MySQL 首次启动自动建表）
-# .env 里放 OPENAI_* / REDIS_ADDR / MYSQL_DSN / RABBITMQ_URL / API_KEYS
+docker compose up -d          # redis + mysql + rabbitmq + milvus(etcd/minio)
+# .env 里放 OPENAI_* / REDIS_ADDR / MYSQL_DSN / RABBITMQ_URL / API_KEYS / MILVUS_ADDR
 ./bin/cr.exe fix -repo <路径> -problem "<报错>"
 ./bin/server.exe              # :8787，默认同进程也消费队列
 ./bin/worker.exe              # 纯执行层，可起多个
@@ -160,6 +186,9 @@ store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_
 | 鉴权 | 无密钥/错密钥 → 401 + `WWW-Authenticate`；Bearer 与 X-API-Key 都通；`/healthz` 免鉴权；SSE 也要求密钥 |
 | 限流（task_rpm=2） | 连提 3 次 → 202/202/429，`Retry-After: 30`、`retry_after_ms: 29724` |
 | 限流隔离 | 提交桶打满后 GET 仍 200；另一个 key 照常 202（不连坐） |
+| 并发上限（max_inflight=1） | 任务在跑时再提 → 429 `{"error":"该调用方在跑的任务数已达上限","inflight":1,"max":1}` |
+| 案例召回 | 库里 1 条时召回 1 条（0.471）；攒到 3 条后召回 2 条（最高 0.666） |
+| 案例可见性 | SSE 出现 `hint` 事件；`/tasks/:id/steps` 第一条 `seq=0 kind=hint` |
 | 密钥不外泄 | Redis 桶名只有摘要（`codebug:rl:task:a0fccb0d`），仓库与日志无明文 |
 
 Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保留 bug 供复跑）。
@@ -175,6 +204,11 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
 - DSH 沙箱曾报 `grantWrite` 失败（workspace ACL 缺 WRITE_OWNER），
   用 `diagnose-windows-sandbox-acl` 脚本修好；备份在 `D:/code/go_agent/acl-recovery/`。
 - `go mod tidy` 会因 segmentio 测试依赖报错，新增依赖请逐个 `go get <pkg>`。
+- **模块缓存会解压出空目录**（segmentio 那次、milvus SDK 这次都是）。
+  症状：`go build` 报 `missing go.sum entry` 或 `cannot find module providing package`。
+  处理：删掉 `D:/Cache/go-mod/<module>@<ver>` 目录后 `go mod download <module>` 重新解压。
+- Milvus 的 `collections/get_stats` 返回 `rowCount=0` 是正常的——它只统计已 seal 的段，
+  刚插入的数据在 growing segment 里。要确认条数就用 search 或 query。
 - `D:/Cache/go-mod` 里 `segmentio/asm@v1.2.1` 曾是残缺副本，处理方式见 2026-11-27.md。
 - MCP stdio 模式下 stdout 被协议独占，日志必须走 stderr。
 
@@ -186,7 +220,9 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
 - 没有延迟重试：任务失败直接进死信，不做退避（需 delayed-message-exchange 插件）。
 - 消息重投会让同一条 SSE 收到两轮事件、seq 重复，靠客户端去重。
 - 鉴权只有 API Key：没有 OAuth/JWT/签名，也没有密钥轮换与过期，换 key 要重启。
-- 没有按调用方的并发任务上限：限的是提交速率，一个调用方仍可持续提交把队列堆满。
-- 没配 Redis 时限流退化为进程内，实际放行量 = 配额 × 实例数。
+- 案例召回是词面相似度（字符 n-gram），不是语义检索；换领域或换语言就召不回。
+- 案例库只增不删，没有「修错了要下架」的机制。
+- 并发配额是软上限：拿不到分布式锁时放行（fail open），极端情况下会短暂超出。
+- 没配 Redis 时限流按实例数放大，并发配额的锁也只在本进程内有效。
 - 锁丢失会中止任务，但已写入 worktree 的改动不会自动回滚（worktree 会被删除，主仓库无污染）。
 

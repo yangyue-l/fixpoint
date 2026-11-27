@@ -21,6 +21,9 @@
 | 进程重启把在跑的任务弄丢 | 任务派发走 RabbitMQ，未 ack 的消息重投给别的实例 |
 | HTTP 层被重 CPU 的编译拖累 | 执行层拆成独立的 `cmd/worker`，按 CPU 单独扩容 |
 | 接口裸奔、被刷爆 | API Key 鉴权（常量时间比较）+ 按调用方的令牌桶限流，提交任务单独一个更紧的桶 |
+| 一个调用方把队列堆满 | 按调用方的并发任务上限：数的是「还没跑完的任务」，不是请求速率 |
+| 同一个坑反复踩 | 修成功的案例存进 Milvus，下次开工前召回相似案例注入 prompt |
+
 
 
 
@@ -46,16 +49,19 @@ flowchart TB
 
     subgraph workerW["Worker 实例 W · 纯执行"]
         W1["queue.Consume<br/>prefetch=2"] --> W2["runner.Handle"]
-        W2 --> W3["仓库锁<br/>SET NX PX + 看门狗"]
+        W2 --> W7["cases.Recall<br/>历史相似案例"]
+        W7 --> W3["仓库锁<br/>SET NX PX + 看门狗"]
         W3 --> W4["agent 内核<br/>eino ADK"]
         W4 --> W5["verify<br/>build → vet → test"]
         W4 --> W6["broker.Publish"]
+        W2 --> W8["cases.Add<br/>只存成功的"]
     end
 
     subgraph mw["中间件（Docker）"]
         MQ["RabbitMQ<br/>quorum 队列 + 死信"]
-        R["Redis 7<br/>Pub/Sub · 分布式锁"]
+        R["Redis 7<br/>Pub/Sub · 分布式锁 · 令牌桶"]
         M["MySQL 8.4<br/>task / task_step"]
+        V["Milvus 2.6<br/>案例向量库"]
     end
 
     subgraph iso["任务隔离"]
@@ -74,6 +80,8 @@ flowchart TB
     A1 --> M
     A3 --> M
     W3 --> R
+    W7 --> V
+    W8 --> V
     W4 --> WT
     W4 --> W5
 ```
@@ -135,8 +143,10 @@ sequenceDiagram
 | 数据库 | MySQL 8.4 | Docker 起，`migrations/001_init.sql` 建表 |
 | 缓存/协调 | go-redis v9.24.0 | Pub/Sub 事件总线 + `SET NX PX` 分布式锁 |
 | 消息队列 | amqp091-go v1.17.0 | RabbitMQ quorum 队列 + 死信队列 + prefetch 控并发 |
+| 向量库 | Milvus 2.6（REST） | 历史案例召回；**不引 gRPC SDK**，直接打 RESTful 接口 |
 | MCP | modelcontextprotocol/go-sdk v1.8.0 | `fix_bug` / `verify_repo` 两个任务级工具 |
 | 测试 | miniredis v2.41.0 | 内存 Redis 做单测，真中间件做集成测试 |
+
 
 可选项（未接入）：Milvus 用于历史修复案例召回。
 
@@ -156,7 +166,8 @@ internal/
   api/              gin 路由、SSE、任务投递、鉴权与限流中间件
   auth/             API Key 解析与常量时间比对
   ratelimit/        令牌桶限流（Redis Lua 共享 / 进程内降级）
-  runner/           执行层：加锁 → 跑 agent → 写结果 → 推事件
+  cases/            历史案例库：哈希向量 + Milvus REST + 空实现
+  runner/           执行层：召回案例 → 加锁 → 跑 agent → 写结果 → 存案例
   queue/            任务队列接口 + RabbitMQ 实现 + 进程内降级
   agent/            eino ADK 组装、system prompt、Fix 闭环、OnEvent 回调
   tools/            5 个工具 + 越界防护 + 命令白名单
@@ -168,7 +179,7 @@ internal/
   config/           环境变量 + .env 加载
   mcpserver/        MCP 工具实现
 migrations/         建表脚本（Docker 首启自动执行）
-docker-compose.yml  redis:7-alpine + mysql:8.4 + rabbitmq:4-management
+docker-compose.yml  redis:7-alpine + mysql:8.4 + rabbitmq:4-management + milvus:2.6.5(+etcd+minio)
 ```
 
 
@@ -192,6 +203,10 @@ RABBITMQ_URL=amqp://codebug:codebug123@127.0.0.1:5672/
 
 # 调用方凭据：name:secret[:rpm[:task_rpm]]，逗号分隔
 API_KEYS=demo:sk-demo-change-me:600:20,ci:sk-ci-change-me:120:5
+MAX_INFLIGHT_PER_CALLER=5
+
+# 历史案例召回（Milvus 走 REST，不需要 SDK）
+MILVUS_ADDR=127.0.0.1:19530
 EOF
 
 # 3. 构建
@@ -205,8 +220,8 @@ go build -o bin/cr.exe     ./cmd/cr
 ```
 
 **不配中间件也能跑**：没有 `MYSQL_DSN` 用内存存储，没有 `REDIS_ADDR` 用进程内总线/锁/限流，
-没有 `RABBITMQ_URL` 用进程内队列，没有 `API_KEYS` 就不鉴权——都能跑通，只是各自少一层保障。
-每种降级都会打日志，不会静默。
+没有 `RABBITMQ_URL` 用进程内队列，没有 `API_KEYS` 就不鉴权，没有 `MILVUS_ADDR` 就关掉案例召回——
+都能跑通，只是各自少一层保障。每种降级都会打日志，不会静默。
 
 
 ### 拆开 API 与 Worker
@@ -252,6 +267,13 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 | `API_KEYS` | 空 | `name:secret[:rpm[:task_rpm]]`，逗号分隔；为空则不鉴权（启动告警） |
 | `RATE_LIMIT_RPM` | `120` | 每个调用方每分钟的通用请求上限，`0` 表示不限 |
 | `TASK_RATE_LIMIT_RPM` | `10` | 提交任务的每分钟上限，单独一个桶 |
+| `MAX_INFLIGHT_PER_CALLER` | `5` | 每个调用方同时在跑的任务上限（`0` 不限） |
+| `MILVUS_ADDR` | 空 | 为空则关闭历史案例召回（不写也不读） |
+| `CASE_COLLECTION` | `codebug_cases` | Milvus 集合名 |
+| `CASE_TOP_K` | `3` | 每次召回几条案例 |
+| `CASE_MIN_SCORE` | `0.25` | 相似度阈值，低于此值不注入 prompt |
+| `EMBEDDING_DIM` | `512` | 哈希向量维度 |
+
 | `REPO_LOCK_TTL_SEC` | `90` | 仓库锁过期时间，看门狗按 TTL/3 续约 |
 | `REPO_LOCK_WAIT_SEC` | `180` | 抢不到锁最多排队多久，超时任务失败 |
 | `SSE_POLL_SEC` | `10` | SSE 定时回查状态的间隔（Pub/Sub 无历史，需要兜底） |
@@ -287,15 +309,17 @@ curl -N -H "Authorization: Bearer $KEY" localhost:8789/api/v1/tasks/<id>/events
 # 换成另一个实例也照样能收到
 ```
 
-SSE 事件类型：`history`（回放落库步骤）、`think`、`tool_call`、`tool_result`、`error`、`done`。
+SSE 事件类型：`history`（回放落库步骤）、`hint`（召回的历史案例数）、`think`、`tool_call`、`tool_result`、`error`、`done`。
 
 错误响应：
 
-| 状态码 | 场景 | 关键头 |
+| 状态码 | 场景 | 关键头 / 字段 |
 |---|---|---|
 | `401` | 没带密钥 / 密钥不对 | `WWW-Authenticate: Bearer realm="codebug"` |
 | `429` | 超出该调用方的令牌桶配额 | `Retry-After: <秒>`，响应体含 `retry_after_ms` |
+| `429` | 该调用方在跑的任务已达并发上限 | 响应体含 `inflight` / `max`，与限流用 `error` 文案区分 |
 | `503` | 任务投递失败（broker 不可用） | 任务已落成 `failed`，不会挂在 pending |
+
 
 
 ---
@@ -317,6 +341,7 @@ SSE 事件类型：`history`（回放落库步骤）、`think`、`tool_call`、`
 | `steps` | `INT` | ReAct 轮数 |
 | `elapsed_ms` | `BIGINT` | 总耗时 |
 | `model` | `VARCHAR(64)` | 使用的模型 |
+| `api_key` | `VARCHAR(64)` | 提交方（密钥摘要前缀，不含明文）；用于并发配额 |
 | `summary` | `TEXT NULL` | 模型最终结论 |
 | `diff` | `MEDIUMTEXT NULL` | 生成的补丁（已过滤二进制） |
 | `error` | `TEXT NULL` | 失败原因 |
@@ -327,6 +352,8 @@ SSE 事件类型：`history`（回放落库步骤）、`think`、`tool_call`、`
 - `idx_task_status_created (status, created_at)` — 列表页按状态过滤 + 时间排序
 - `idx_task_repo (repo_path(191))` — 按仓库查历史；路径用前缀索引，避免长路径把索引键撑大
 - `idx_task_created (created_at)` — 纯时间序分页
+- `idx_task_api_key_status (api_key, status)` — 并发配额查询正好是这两列的组合过滤
+
 
 ### `task_step` — 执行步骤（审计与复盘）
 
@@ -402,6 +429,22 @@ prompt 里写「不要改测试」是建议，工具层直接拒绝写 `*_test.g
 **18. 限流器故障时放行，不是拒绝。**
 Redis 抖一下就把整个 API 变成 503，代价比短暂失去限流大得多。所以脚本报错时记日志并放行（fail open）。这是可用性优先的取舍，不是疏忽——真要严格，应该让 Redis 成为硬依赖并在启动时就拒绝服务。
 
+**19. 并发上限与限流是两个约束，不能合并。**
+限流管「入口速度」（每分钟能提几次），并发上限管「同时在跑的量」（队列里堆了多少）。只做限流，一个调用方仍能按 `task_rpm` 持续提交把队列堆满；只做并发上限，短时间的高频请求还是会打到数据库。两个都要。
+
+**20. 并发上限从库里数，不用 Redis 计数器。**
+「同时有多少任务没跑完」这个事实本来就在 `status` 字段里。从库里数最准，而且任务一终态计数自动就降了——不需要任何显式的加减。Redis 计数器在 worker 被 kill 时会泄漏，得靠 TTL 兜底，反而更脆。代价是「查计数 + 建任务」不原子，所以用一把短命的分布式锁包起来（复用仓库锁那套基础设施）。
+
+**21. 案例库是增强，不是依赖。**
+Redis / MySQL / RabbitMQ 挂了都必须启动失败——它们承载的是正确性（事件、状态、任务不丢）。Milvus 挂了只关掉召回：顶多回到没有提示的老样子，修复本身照常。所以 `buildCases` 连不上时打日志降级，而不是 `Fatal`。
+
+**22. 不引 Milvus 的 gRPC SDK。**
+建集合 / 插入 / 检索这三个动作，Milvus 2.4+ 的 RESTful 接口完全够用。少引 SDK 就少几十个传递依赖（grpc、protobuf、gogo…），编译更快、升级面更小。这套需求不值得为「用官方 SDK」付出那个依赖面。
+
+**23. 没有 embedding 服务，就不假装语义检索。**
+本机模型通道的 `/v1/embeddings` 是 404。与其硬塞一个假的「语义召回」，不如老实做字符 n-gram 哈希向量：对「同一个 bug 换个说法再报一次」够用，且零依赖、可离线、可单测。`Embedder` 是接口，将来接上真 embedding 只需换一个实现。相似度低于阈值的宁可不给——噪音提示比没有提示更糟。
+
+
 
 
 ---
@@ -423,6 +466,9 @@ Fixture：`D:/tmp-codebug-fixture`，折扣边界 `>` 应为 `>=`，补丁 2 行
 | **鉴权** | 无密钥 / 错误密钥 → 401 + `WWW-Authenticate`；`Bearer` 与 `X-API-Key` 两种写法都通；`/healthz` 免鉴权 |
 | **限流**（demo key `task_rpm=2`） | 连续提交 3 次 → 202 / 202 / 429，`Retry-After: 30`、`retry_after_ms: 29724` |
 | **限流隔离** | 提交桶打满后 `GET /tasks` 仍 200；另一个调用方 `ci` 照常 202（不连坐） |
+| **并发上限**（`MAX_INFLIGHT_PER_CALLER=1`） | 任务在跑时再提交 → 429 `{"error":"该调用方在跑的任务数已达上限","inflight":1,"max":1}` |
+| **案例召回**（换说法描述同一 bug） | 库里 1 条时召回 1 条（相似度 0.471）；攒到 3 条后召回 2 条（最高 0.666） |
+| **案例可见性** | SSE 里出现 `hint` 事件；`/tasks/:id/steps` 第一条是 `seq=0 kind=hint` |
 | **密钥不外泄** | Redis 桶名只有摘要（`codebug:rl:task:a0fccb0d`），全仓库与日志中无明文 |
 | `GET /api/v1/stats` | `{"total":3,"succeeded":3,"success_rate":1,"avg_steps":6,"avg_elapsed_ms":21546}` |
 
@@ -441,9 +487,13 @@ go test ./internal/store/ -run MySQL -v
 
 $env:RABBITMQ_URL="amqp://codebug:codebug123@127.0.0.1:5672/"
 go test ./internal/queue/ -run Integration -v
+
+$env:MILVUS_ADDR="127.0.0.1:19530"
+go test ./internal/cases/ -run Milvus -v
 ```
 
-覆盖的关键行为：工具越界与命令注入拒绝、CRLF 兼容、SSE 回放/实时/回查三条路径、`done` 不重复、跨实例 Pub/Sub、锁互斥/超时/取消/防误删、看门狗续约、gorm 的 NULL 列与 `clientFoundRows` 语义、建表脚本可重放、队列投递/消费/背压、**断连后消息重投**、毒丸消息进死信、终态任务的幂等跳过、投递失败落成 failed、密钥解析与常量时间比对、令牌桶突发/补充/隔离、**多实例共享同一份配额**、鉴权先于限流、提交桶与读桶互不连坐。
+覆盖的关键行为：工具越界与命令注入拒绝、CRLF 兼容、SSE 回放/实时/回查三条路径、`done` 不重复、跨实例 Pub/Sub、锁互斥/超时/取消/防误删、看门狗续约、gorm 的 NULL 列与 `clientFoundRows` 语义、建表脚本可重放（含 002 迁移）、队列投递/消费/背压、**断连后消息重投**、毒丸消息进死信、终态任务的幂等跳过、投递失败落成 failed、密钥解析与常量时间比对、令牌桶突发/补充/隔离、**多实例共享同一份配额**、鉴权先于限流、提交桶与读桶互不连坐、并发配额按调用方隔离且终态自动释放、向量归一化与相似度排序、低分案例被过滤、案例库故障不影响修复。
+
 
 
 
@@ -460,18 +510,20 @@ go test ./internal/queue/ -run Integration -v
 - **没有延迟重试**。任务失败直接进死信队列，不做退避重试（RabbitMQ 原生延迟需要 `delayed-message-exchange` 插件）。
 - **消息重投会让同一条 SSE 连接收到两轮事件**，`seq` 会重复。客户端按 `seq` 去重即可，服务端不做跨执行的去重。
 - **鉴权只有 API Key**。没有 OAuth / JWT / 签名，也不做密钥轮换与过期；密钥变更需要改配置重启。
-- **没有按调用方的并发任务上限**。限流限制的是「请求速率」，不是「同时在跑的任务数」——一个调用方仍可以持续提交把队列堆满（只是速率被压到 `task_rpm`）。
-- **没配 Redis 时限流会退化成进程内**，实际放行量 = 配额 × 实例数。多实例部署必须配 Redis。
-- **没有历史案例召回**。Milvus 那一层还没做，需要先攒够成功样本。
+- **没配 Redis 时限流与并发配额都会退化**：限流按实例数放大，并发配额的锁只在本进程内有效。多实例部署必须配 Redis。
+- **案例召回是词面相似度，不是语义检索**。字符 n-gram 哈希向量召不回「换了领域但同一个模式」的问题，也跨不了语言。接上真正的 embedding 服务才能解决。
+- **案例库没有清理策略**。只增不删，也没有「案例修错了要下架」的机制。
+- **并发配额是软上限**：检查与建任务靠一把分布式锁包住，锁拿不到时放行（fail open），极端情况下会短暂超出。
 - **未在 Linux 上验证**。worktree、路径、命令白名单都按 Windows 调过，跨平台还需一轮适配。
 
 ## 路线图
 
-1. **按调用方的并发任务上限** —— 限住「同时在跑」而不只是「提交速率」，需要给 `task` 表加调用方字段
-2. **Milvus 历史案例召回** —— 成功修复的 diff 作为案例库，新任务先召回相似案例再动手
+1. **接入真正的 embedding 服务** —— 把 `Embedder` 换成神经网路向量，召回从「词面」升级到「语义」
+2. **案例库治理** —— 清理策略 + 人工下架（修错了的案例不该继续当教材）
 3. **密钥轮换** —— 支持双密钥过渡期，避免换 key 就得重启
 4. **孤儿 worktree 自动清理** —— worker 启动时 prune 掉本仓库的失效 worktree
 5. **Linux/macOS 适配** —— 路径与命令白名单的平台差异
+
 
 
 
