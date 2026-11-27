@@ -63,7 +63,6 @@ func Load() Config {
 // RedisEnabled 表示是否配置了 Redis（决定事件总线与锁用哪种实现）。
 func (c Config) RedisEnabled() bool { return c.RedisAddr != "" }
 
-
 // Validate 只校验真正必需的项，缺 key 就没法跑，早失败早报错。
 func (c Config) Validate() error {
 	if c.APIKey == "" {
