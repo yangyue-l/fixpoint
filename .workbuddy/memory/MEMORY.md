@@ -41,7 +41,7 @@ internal/queue               任务队列接口 + RabbitMQ + 进程内降级
 internal/auth                API Key 解析 + 常量时间比对（不存明文）+ 同名多密钥轮换
 internal/ratelimit           令牌桶限流：Redis Lua 共享 / 进程内降级
 internal/cases               历史案例库：哈希/bge-m3 向量 + Milvus REST + 空实现
-                             + 下架（Delete）+ 保留期（DeleteBefore）
+                             + 下架（Delete）+ 保留期（DeleteBefore）+ 异步写（Async）
 internal/api                 gin 路由、SSE 推流、任务投递、鉴权与限流中间件、
                              Request-ID / 访问日志 / 手写 /metrics
 internal/workspace           worktree 生命周期 + diff + Sweep（清理被 kill 留下的）
@@ -115,9 +115,8 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
 
 ## 待办（按简历价值排序）
 
-1. **向量写入异步化**（未开始）：现在存在任务收尾路径上，案例多了会拖慢收尾。
-2. **密钥热加载**（未开始）：轮换已能不停机，但每一步还得重启；SIGHUP 重读 .env 才彻底免重启。
-3. **golangci-lint 转阻塞**（未开始）：配置还没在本地验证过，见「环境坑」。
+1. **密钥热加载**（未开始）：轮换已能不停机，但每一步还得重启；Windows 没有 SIGHUP，得走管理接口。
+2. **golangci-lint 转阻塞**（未开始）：配置还没在本地验证过，见「环境坑」。
 4. **分布式追踪**（未开始）：现在只有 Request-ID + 文本日志，跨进程靠 grep。
 5. **结构化日志**（未开始）：`log.Printf` 文本，多实例聚合要靠正则。
 6. **案例容量上限**（未开始）：保留期只管「太老的」，不管「太多了」。
@@ -241,6 +240,19 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
 - 副作用：`task.api_key` 里存的值从摘要变成名字，升级那一刻在跑的老任务
   不计入新调用方的并发配额（一次性、自愈）。该列语义已改成「提交方标识」。
 
+## 九期 案例写入异步化（本轮完成）
+
+- `cases.Async` 装饰器：**只把 Add 变成入队即返回**，Recall / Delete / DeleteBefore 全透传。
+  召回必须同步（开工前就要提示），下架与清理是运维动作、本来就该等结果。
+- 队列满**丢新的不阻塞**：少存一条案例远好过让修复任务卡在收尾。丢时记日志 + 计数。
+- 单 worker：向量是 CPU 上算的，并发两路只会互相抢核。
+- `Close` 先排空再关底层——不排空的话每次滚动发布都丢最后几条。
+- **顺带修了个老 bug**：`cmd/cr` 与 `cmd/mcp` 都靠 `defer k.Close()`，但
+  `os.Exit` / `log.Fatal` 都不跑 defer。以前 Close 只关连接看不出问题，
+  现在要排空写队列，不修就等于 CLI 修好的案例全丢。改成显式关闭再退出。
+- 实测：日志顺序「已排队写入」→「任务完成」→「已存入案例库」，
+  收尾路径不再等算向量与插库；`/healthz` 的 cases 显示 `milvus+async`。
+
 ## 运行方式
 
 ```bash
@@ -304,6 +316,7 @@ store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_
 | 保留期清理 | 90 天前的案例被删、当天的留下；保留期配 0 时一次都不清理 |
 | 遗留 worktree | 建 worktree 后不 Close（模拟被 kill）→ 时间拨回 2 小时 → `Sweep` 后目录消失、`git worktree list` 只剩主工作区 |
 | 端到端回归 | 改动全部落地后跑一次真实修复：21s / 6 轮 succeeded，案例库重新入库 1 条，`tasks_total{succeeded}=4` |
+| 案例写入异步化 | 日志顺序「已排队写入」→「任务完成」→「已存入案例库」，收尾路径不再等算向量与插库；`/healthz` 显示 `milvus+async` |
 
 Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保留 bug 供复跑）。
 
@@ -360,6 +373,9 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
 - 案例清理只在 worker 的消费循环里跑，纯 API 实例不清理；也没有「条数上限」。
 - 指标是每实例的：worker 不接 HTTP，没有 `/metrics`，只能看日志。
 - 没有分布式追踪：只有 Request-ID + 文本日志，跨进程靠 grep。
+- **案例写入是异步的**：队列 64 条、单 worker，满了丢新的；进程被强杀时队列里
+  没写完的会丢（正常退出会排空）。
+- **worker 侧没有 /metrics**：worker 不接 HTTP，只能看日志。
 - **Milvus 删除是逻辑删除**，`deleteCount` 会把已删除的行再匹配一次——
   任何「用 deleteCount 判断是否存在」的写法都是错的。
 - **Prometheus 文本格式不允许重复标签组合**：同一指标同名同标签出现两次，
