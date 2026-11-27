@@ -1,10 +1,21 @@
 package cases
 
 import (
+	"context"
 	"math"
 	"strings"
 	"testing"
 )
+
+// embed 是测试用的辅助函数：向量计算失败就直接失败。
+func embed(t *testing.T, e Embedder, s string) []float32 {
+	t.Helper()
+	v, err := e.Embed(context.Background(), s)
+	if err != nil {
+		t.Fatalf("Embed(%q) 失败: %v", s, err)
+	}
+	return v
+}
 
 // TestHashingEmbedderShape 确认向量维度正确且已归一化。
 //
@@ -12,7 +23,7 @@ import (
 // 否则「字多」的文本会仅仅因为模长大而胜出。
 func TestHashingEmbedderShape(t *testing.T) {
 	e := NewHashingEmbedder(256)
-	v := e.Embed("折扣边界错误：满 200 应减 30")
+	v := embed(t, e, "折扣边界错误：满 200 应减 30")
 
 	if len(v) != 256 {
 		t.Fatalf("维度应为 256，实际 %d", len(v))
@@ -27,14 +38,13 @@ func TestHashingEmbedderShape(t *testing.T) {
 	}
 }
 
-// TestHashingEmbedderSimilarity 是这层的核心断言：
-// 同一个 bug 的不同说法要彼此接近，不相关的要远离。
+// TestHashingEmbedderSimilarity 覆盖词面相似度：同一 bug 的不同说法要彼此接近。
 func TestHashingEmbedderSimilarity(t *testing.T) {
 	e := NewHashingEmbedder(512)
 
-	base := e.Embed("折扣边界错误：满 200 应减 30、满 500 应减 80，但临界值没享受折扣")
-	same := e.Embed("满 500 的折扣没生效，折扣边界判断写错了")
-	other := e.Embed("用户模块空指针 panic，nil map 赋值")
+	base := embed(t, e, "折扣边界错误：满 200 应减 30、满 500 应减 80，但临界值没享受折扣")
+	same := embed(t, e, "满 500 的折扣没生效，折扣边界判断写错了")
+	other := embed(t, e, "用户模块空指针 panic，nil map 赋值")
 
 	sameScore := Cosine(base, same)
 	otherScore := Cosine(base, other)
@@ -51,8 +61,8 @@ func TestHashingEmbedderSimilarity(t *testing.T) {
 // 否则存进去的向量和查询时算的向量对不上，检索直接失效。
 func TestHashingEmbedderDeterministic(t *testing.T) {
 	e := NewHashingEmbedder(128)
-	a := e.Embed("go test 报 TestApplyDiscount 失败")
-	b := e.Embed("go test 报 TestApplyDiscount 失败")
+	a := embed(t, e, "go test 报 TestApplyDiscount 失败")
+	b := embed(t, e, "go test 报 TestApplyDiscount 失败")
 
 	for i := range a {
 		if a[i] != b[i] {
@@ -64,8 +74,8 @@ func TestHashingEmbedderDeterministic(t *testing.T) {
 // TestHashingEmbedderCaseAndSpaceInsensitive 确认大小写与空白不影响结果。
 func TestHashingEmbedderCaseAndSpaceInsensitive(t *testing.T) {
 	e := NewHashingEmbedder(128)
-	a := e.Embed("Nil   Map   赋值")
-	b := e.Embed("nil map 赋值")
+	a := embed(t, e, "Nil   Map   赋值")
+	b := embed(t, e, "nil map 赋值")
 	if score := Cosine(a, b); score < 0.999 {
 		t.Fatalf("归一化后应完全一致，实际相似度 %.4f", score)
 	}
@@ -75,7 +85,7 @@ func TestHashingEmbedderCaseAndSpaceInsensitive(t *testing.T) {
 func TestHashingEmbedderShortInput(t *testing.T) {
 	e := NewHashingEmbedder(64)
 	for _, s := range []string{"", " ", "a"} {
-		v := e.Embed(s)
+		v := embed(t, e, s)
 		if len(v) != 64 {
 			t.Fatalf("输入 %q 的向量维度不对: %d", s, len(v))
 		}
@@ -84,6 +94,17 @@ func TestHashingEmbedderShortInput(t *testing.T) {
 				t.Fatalf("输入 %q 应返回零向量", s)
 			}
 		}
+	}
+}
+
+// TestHashingEmbedderThreshold 确认兜底实现的阈值在合理区间。
+// 它属于 embedder 而不是全局配置：不同模型的分数分布完全不同。
+func TestHashingEmbedderThreshold(t *testing.T) {
+	if got := NewHashingEmbedder(512).DefaultThreshold(); got < 0.1 || got > 0.5 {
+		t.Fatalf("哈希向量的推荐阈值应在 0.1~0.5，实际 %.2f", got)
+	}
+	if name := NewHashingEmbedder(512).Name(); name != "hashing-ngram" {
+		t.Fatalf("Name() = %q", name)
 	}
 }
 

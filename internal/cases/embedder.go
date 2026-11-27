@@ -1,6 +1,7 @@
 package cases
 
 import (
+	"context"
 	"hash/fnv"
 	"math"
 	"strings"
@@ -34,14 +35,18 @@ func (e *HashingEmbedder) Name() string { return "hashing-ngram" }
 // Dim 实现 Embedder。
 func (e *HashingEmbedder) Dim() int { return e.dim }
 
+// DefaultThreshold 实现 Embedder。
+// 词面相似度的分数偏低：同一个 bug 换个说法通常落在 0.4~0.7，0.25 能滤掉明显的噪音。
+func (e *HashingEmbedder) DefaultThreshold() float64 { return 0.25 }
+
 // Embed 实现 Embedder：统计 2-gram 与 3-gram 的词频，哈希到固定维度后做 L2 归一化。
 //
 // 归一化是为了让内积等价于余弦相似度——这样长文本不会仅仅因为「字多」就赢。
-func (e *HashingEmbedder) Embed(text string) []float32 {
+func (e *HashingEmbedder) Embed(_ context.Context, text string) ([]float32, error) {
 	vec := make([]float32, e.dim)
 	runes := []rune(normalize(text))
 	if len(runes) < 2 {
-		return vec
+		return vec, nil
 	}
 
 	for n := 2; n <= 3; n++ {
@@ -62,13 +67,13 @@ func (e *HashingEmbedder) Embed(text string) []float32 {
 		sum += float64(v) * float64(v)
 	}
 	if sum == 0 {
-		return vec
+		return vec, nil
 	}
 	norm := float32(math.Sqrt(sum))
 	for i := range vec {
 		vec[i] /= norm
 	}
-	return vec
+	return vec, nil
 }
 
 // normalize 小写化并压掉多余空白。

@@ -50,10 +50,20 @@ type Store interface {
 }
 
 // Embedder 把文本变成定长向量。
+//
+// 带 ctx 和 error 是因为真实实现要发网络请求（本地 Ollama）；
+// 早期版本签名是 `Embed(text) []float32`，接上真模型后没法表达「模型没起来」，
+// 只能返回零向量——那会让召回静默失效，比报错更糟。
 type Embedder interface {
-	Embed(text string) []float32
+	Embed(ctx context.Context, text string) ([]float32, error)
 	Dim() int
 	Name() string
+	// DefaultThreshold 是该 embedder 的推荐相似度阈值。
+	//
+	// 为什么阈值属于 embedder 而不是全局配置：不同模型的分数分布完全不同——
+	// 哈希 n-gram 的「相似」大概 0.4~0.7，bge-m3 的「无关」就已经 0.5 以上。
+	// 用一个全局默认值必然对某一方失效。
+	DefaultThreshold() float64
 }
 
 // Noop 是不启用案例库时的空实现。

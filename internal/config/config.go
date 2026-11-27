@@ -58,8 +58,14 @@ type Config struct {
 	MilvusAddr     string  // 为空则关闭案例库（不写也不读）
 	CaseCollection string  // Milvus 集合名
 	CaseTopK       int     // 每次召回几条
-	CaseMinScore   float64 // 相似度低于此值不注入 prompt（避免拿噪音干扰模型）
-	EmbeddingDim   int     // 哈希向量维度
+	CaseMinScore   float64 // 相似度阈值；0 表示用 embedder 的推荐值
+	EmbeddingDim   int     // 哈希向量的维度（用真模型时不生效）
+
+	// Embedder 选向量实现：hashing（字符 n-gram，兜底）或 ollama（本地模型）
+	Embedder string
+	// 本地 Ollama 的地址与模型名，Embedder=ollama 时必填
+	OllamaURL      string
+	EmbeddingModel string
 }
 
 // Load 从环境变量读取配置，缺省值面向 DeepSeek（OpenAI 兼容协议）。
@@ -97,8 +103,12 @@ func Load() Config {
 		MilvusAddr:     env("MILVUS_ADDR", ""),
 		CaseCollection: env("CASE_COLLECTION", "codebug_cases"),
 		CaseTopK:       envInt("CASE_TOP_K", 3),
-		CaseMinScore:   envFloat("CASE_MIN_SCORE", 0.25),
+		CaseMinScore:   envFloat("CASE_MIN_SCORE", 0),
 		EmbeddingDim:   envInt("EMBEDDING_DIM", 512),
+
+		Embedder:       env("EMBEDDER", "hashing"),
+		OllamaURL:      env("OLLAMA_URL", "http://127.0.0.1:11434"),
+		EmbeddingModel: env("EMBEDDING_MODEL", "bge-m3"),
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -38,6 +39,9 @@ type MilvusOptions struct {
 
 // outputFields 是召回时一并返回的标量字段。
 var outputFields = []string{"repo", "problem", "summary", "diff", "steps", "elapsed_ms", "created_at"}
+
+// vectorField 是向量列名，建集合、写入、检索、维度校验都靠它对齐。
+const vectorField = "vector"
 
 // NewMilvus 连接 Milvus 并确保集合与索引就绪。
 func NewMilvus(ctx context.Context, opt MilvusOptions, emb Embedder) (*Milvus, error) {
@@ -115,6 +119,52 @@ func (m *Milvus) ensure(ctx context.Context) error {
 		map[string]any{"collectionName": m.coll}, nil); err != nil {
 		return fmt.Errorf("加载集合 %s 失败: %w", m.coll, err)
 	}
+
+	// 维度校验放在最后：换 embedder 后旧集合的向量不能复用，
+	// 不校验的话写入会失败在 Milvus 深处，报错信息完全看不出是「维度不匹配」。
+	return m.checkDim(ctx)
+}
+
+// checkDim 校验已有集合的向量维度与当前 embedder 一致。
+//
+// 换 embedder（比如从哈希向量换成本地 bge-m3）时维度会变（512 → 1024），
+// 旧集合必须删掉或换名，否则每一条写入都会失败。
+// 这里在启动时就把它拦下来，并给出可操作的提示。
+func (m *Milvus) checkDim(ctx context.Context) error {
+	var info struct {
+		Fields []struct {
+			Name   string `json:"name"`
+			Params []struct {
+				Key   string `json:"key"`
+				Value string `json:"value"`
+			} `json:"params"`
+		} `json:"fields"`
+	}
+	if err := m.post(ctx, "/v2/vectordb/collections/describe",
+		map[string]any{"collectionName": m.coll}, &info); err != nil {
+		return fmt.Errorf("读取集合 %s 结构失败: %w", m.coll, err)
+	}
+
+	for _, f := range info.Fields {
+		if f.Name != vectorField {
+			continue
+		}
+		for _, p := range f.Params {
+			if p.Key != "dim" {
+				continue
+			}
+			got, err := strconv.Atoi(p.Value)
+			if err != nil {
+				continue
+			}
+			if got != m.dim {
+				return fmt.Errorf(
+					"集合 %s 的向量维度是 %d，当前 embedder（%s）是 %d 维：换 embedder 后旧向量不能复用，"+
+						"请删除该集合或改用其它 CASE_COLLECTION",
+					m.coll, got, m.emb.Name(), m.dim)
+			}
+		}
+	}
 	return nil
 }
 
@@ -161,6 +211,11 @@ func (m *Milvus) Add(ctx context.Context, c Case) error {
 		c.CreatedAt = time.Now().Unix()
 	}
 
+	vec, err := m.emb.Embed(ctx, c.Problem)
+	if err != nil {
+		return fmt.Errorf("计算案例向量失败: %w", err)
+	}
+
 	row := map[string]any{
 		"id":         truncate(c.ID, 60),
 		"repo":       truncate(c.Repo, maxRepo),
@@ -170,7 +225,7 @@ func (m *Milvus) Add(ctx context.Context, c Case) error {
 		"steps":      c.Steps,
 		"elapsed_ms": c.ElapsedMS,
 		"created_at": c.CreatedAt,
-		"vector":     m.emb.Embed(c.Problem),
+		"vector":     vec,
 	}
 	payload := map[string]any{"collectionName": m.coll, "data": []map[string]any{row}}
 	if err := m.post(ctx, "/v2/vectordb/entities/insert", payload, nil); err != nil {
@@ -188,9 +243,14 @@ func (m *Milvus) Recall(ctx context.Context, problem string, topK int) ([]Case, 
 		topK = 3
 	}
 
+	vec, err := m.emb.Embed(ctx, problem)
+	if err != nil {
+		return nil, fmt.Errorf("计算查询向量失败: %w", err)
+	}
+
 	payload := map[string]any{
 		"collectionName": m.coll,
-		"data":           [][]float32{m.emb.Embed(problem)},
+		"data":           [][]float32{vec},
 		"annsField":      "vector",
 		"limit":          topK,
 		"outputFields":   outputFields,

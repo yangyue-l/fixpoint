@@ -75,7 +75,7 @@ func Build(ctx context.Context, cfg config.Config) (*App, error) {
 	}
 	a.Queue = q
 
-	a.Cases = buildCases(ctx, cfg)
+	a.Cases = buildCases(ctx, cfg, &a.Cfg)
 	return a, nil
 }
 
@@ -208,12 +208,18 @@ func buildKeys(cfg config.Config) (*auth.Set, error) {
 // 连不上 Milvus 不退出，只关掉召回——这是唯一一个「挂了也能照常干活」的组件：
 // 案例召回是增强，不是依赖。Redis/MySQL/RabbitMQ 挂了都必须退出，
 // 因为它们承载的是正确性（事件、状态、任务不丢），而不是提示质量。
-func buildCases(ctx context.Context, cfg config.Config) cases.Store {
+func buildCases(ctx context.Context, cfg config.Config, out *config.Config) cases.Store {
 	if !cfg.CasesEnabled() {
 		log.Println("未配置 MILVUS_ADDR：历史案例召回关闭（不写也不读）")
 		return cases.Noop{}
 	}
-	emb := cases.NewHashingEmbedder(cfg.EmbeddingDim)
+
+	emb, err := buildEmbedder(ctx, cfg)
+	if err != nil {
+		log.Printf("初始化向量模型失败，历史案例召回关闭（不影响修复）: %v", err)
+		return cases.Noop{}
+	}
+
 	m, err := cases.NewMilvus(ctx, cases.MilvusOptions{
 		Addr:       cfg.MilvusAddr,
 		Collection: cfg.CaseCollection,
@@ -222,7 +228,33 @@ func buildCases(ctx context.Context, cfg config.Config) cases.Store {
 		log.Printf("连接 Milvus 失败，历史案例召回关闭（不影响修复）: %v", err)
 		return cases.Noop{}
 	}
+
+	// 阈值没显式配置时用 embedder 的推荐值：不同模型的分数分布差很多，
+	// 一个全局默认值必然对某一方失效。
+	if out.CaseMinScore <= 0 {
+		out.CaseMinScore = emb.DefaultThreshold()
+	}
 	log.Printf("已连接 Milvus %s（集合 %s，向量 %s dim=%d，topK=%d，阈值 %.2f）",
-		cfg.MilvusAddr, cfg.CaseCollection, emb.Name(), emb.Dim(), cfg.CaseTopK, cfg.CaseMinScore)
+		cfg.MilvusAddr, cfg.CaseCollection, emb.Name(), emb.Dim(), cfg.CaseTopK, out.CaseMinScore)
 	return m
+}
+
+// buildEmbedder 按 EMBEDDER 选择向量实现。
+func buildEmbedder(ctx context.Context, cfg config.Config) (cases.Embedder, error) {
+	switch strings.ToLower(cfg.Embedder) {
+	case "", "hashing":
+		return cases.NewHashingEmbedder(cfg.EmbeddingDim), nil
+	case "ollama":
+		emb, err := cases.NewOllama(ctx, cases.OllamaOptions{
+			BaseURL: cfg.OllamaURL,
+			Model:   cfg.EmbeddingModel,
+		})
+		if err != nil {
+			return nil, err
+		}
+		log.Printf("向量模型就绪：%s（%d 维，来自 %s）", emb.Name(), emb.Dim(), cfg.OllamaURL)
+		return emb, nil
+	default:
+		return nil, fmt.Errorf("未知的 EMBEDDER %q（可选 hashing / ollama）", cfg.Embedder)
+	}
 }
