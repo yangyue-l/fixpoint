@@ -22,7 +22,7 @@ func newTestServer(t *testing.T) (*Server, *store.Memory, *broker.Local) {
 	mem := store.NewMemory()
 	bus := broker.NewLocal()
 	cfg := config.Config{Model: "test-model", SSEPollInterval: 50 * time.Millisecond}
-	srv := New(nil, cfg, Deps{Store: mem, Bus: bus, Locker: lock.NewLocal()})
+	srv := New(cfg, Deps{Store: mem, Bus: bus, Locker: lock.NewLocal()})
 	return srv, mem, bus
 }
 

@@ -14,7 +14,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
-	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/auth"
 	"github.com/liu/codebug/internal/broker"
 	"github.com/liu/codebug/internal/cancel"
@@ -46,7 +45,6 @@ type Deps struct {
 
 // Server 聚合 API 所需的全部依赖。
 type Server struct {
-	engine   *agent.Engine
 	store    store.Store
 	bus      broker.Bus
 	locker   lock.Locker
@@ -63,7 +61,10 @@ type Server struct {
 //
 // 注意这里已经没有并发闸门了：一期是 `chan struct{}` 信号量，
 // 现在并发由队列的 prefetch 控制——信号量只能约束单进程，prefetch 能随实例数放大。
-func New(engine *agent.Engine, cfg config.Config, d Deps) *Server {
+//
+// 也不持有 agent.Engine：API 层一行执行代码都不该有。
+// 最后一项同步执行（/verify）改成投递任务之后，这里彻底不需要引擎了。
+func New(cfg config.Config, d Deps) *Server {
 	if d.Bus == nil {
 		d.Bus = broker.NewLocal()
 	}
@@ -86,7 +87,6 @@ func New(engine *agent.Engine, cfg config.Config, d Deps) *Server {
 		d.CaseMode = "off"
 	}
 	return &Server{
-		engine:   engine,
 		store:    d.Store,
 		bus:      d.Bus,
 		locker:   d.Locker,
@@ -180,21 +180,25 @@ func (s *Server) createTask(c *gin.Context) {
 		ID:       newID(),
 		RepoPath: req.Repo,
 		Problem:  req.Problem,
+		Kind:     store.TaskKindFix,
 		Status:   store.StatusPending,
 		Model:    s.cfg.Model,
 		Caller:   caller,
 	}
-	if err := s.store.CreateTask(c.Request.Context(), task); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	job := queue.Job{
+	s.submit(c, task, queue.Job{
 		TaskID:        task.ID,
 		Repo:          req.Repo,
 		Problem:       req.Problem,
 		MaxIterations: req.MaxIterations,
 		AllowTestEdit: req.AllowTestEdit,
+	})
+}
+
+// submit 是「提交类接口」的公共骨架：落库 → 投递 → 202。
+func (s *Server) submit(c *gin.Context, task *store.Task, job queue.Job) {
+	if err := s.store.CreateTask(c.Request.Context(), task); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
 	}
 	if err := s.queue.Publish(c.Request.Context(), job); err != nil {
 		// 投递失败必须把任务落成失败，否则它会永远停在 pending，
@@ -208,6 +212,7 @@ func (s *Server) createTask(c *gin.Context) {
 
 	c.JSON(http.StatusAccepted, gin.H{
 		"id":     task.ID,
+		"kind":   task.KindOrFix(),
 		"status": task.Status,
 		"events": fmt.Sprintf("/api/v1/tasks/%s/events", task.ID),
 	})
@@ -349,21 +354,39 @@ type verifyReq struct {
 	Repo string `json:"repo" binding:"required"`
 }
 
+// verifyRepo 把「只验证」也做成异步任务。
+//
+// 之前是同步跑：一次 go build + vet + test 最长 300 秒，全压在 API 实例上。
+// 这和「API 只做轻活、执行交给 worker」的架构是矛盾的——一个 verify 就能把
+// 接请求的进程占住，同时提交任务和 SSE 都会跟着变慢。
+//
+// 改成任务之后还白捡三件事：可取消、有 SSE、结果落库可查。
 func (s *Server) verifyRepo(c *gin.Context) {
 	var req verifyReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	res, err := s.engine.VerifyRepo(c.Request.Context(), req.Repo)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+
+	caller := ""
+	if key, ok := identityFrom(c); ok {
+		caller = key.ID
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"ok":         res.OK,
-		"stage":      res.Stage,
-		"output":     res.Output,
-		"elapsed_ms": res.Elapsed.Milliseconds(),
-	})
+	// 验证和修复抢的是同一批 worker，所以同样要过并发配额
+	if caller != "" && s.cfg.MaxInflightPerCaller > 0 {
+		if resp, ok := s.admit(c, caller); !ok {
+			c.JSON(resp.code, resp.body)
+			return
+		}
+	}
+
+	task := &store.Task{
+		ID:       newID(),
+		RepoPath: req.Repo,
+		Kind:     store.TaskKindVerify,
+		Status:   store.StatusPending,
+		Model:    s.cfg.Model,
+		Caller:   caller,
+	}
+	s.submit(c, task, queue.Job{TaskID: task.ID, Repo: req.Repo})
 }

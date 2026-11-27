@@ -123,26 +123,31 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 	}
 
 	start := time.Now()
-	rep, err := r.fx.Fix(runCtx, Request{
-		Repo:          repo,
-		Problem:       problem,
-		MaxIterations: job.MaxIterations,
-		AllowTestEdit: job.AllowTestEdit,
-		CaseID:        task.ID,
-		OnEvent: func(ev agent.Event) {
-			// 先广播再落库：实时性优先，落库慢一点不影响客户端观感
-			if pubErr := r.d.Bus.Publish(runCtx, task.ID, ev); pubErr != nil {
-				log.Printf("[%s] 推送事件失败（任务 %s seq=%d）: %v", r.d.Cfg.InstanceID, task.ID, ev.Seq, pubErr)
-			}
-			_ = r.d.Store.AppendStep(runCtx, &store.Step{
-				TaskID:   task.ID,
-				Seq:      ev.Seq,
-				Kind:     ev.Kind,
-				ToolName: ev.Tool,
-				Content:  ev.Content,
-			})
-		},
-	})
+	var rep *agent.Report
+	if task.KindOrFix() == store.TaskKindVerify {
+		rep, err = r.verifyTask(runCtx, repo)
+	} else {
+		rep, err = r.fx.Fix(runCtx, Request{
+			Repo:          repo,
+			Problem:       problem,
+			MaxIterations: job.MaxIterations,
+			AllowTestEdit: job.AllowTestEdit,
+			CaseID:        task.ID,
+			OnEvent: func(ev agent.Event) {
+				// 先广播再落库：实时性优先，落库慢一点不影响客户端观感
+				if pubErr := r.d.Bus.Publish(runCtx, task.ID, ev); pubErr != nil {
+					log.Printf("[%s] 推送事件失败（任务 %s seq=%d）: %v", r.d.Cfg.InstanceID, task.ID, ev.Seq, pubErr)
+				}
+				_ = r.d.Store.AppendStep(runCtx, &store.Step{
+					TaskID:   task.ID,
+					Seq:      ev.Seq,
+					Kind:     ev.Kind,
+					ToolName: ev.Tool,
+					Content:  ev.Content,
+				})
+			},
+		})
+	}
 	if err != nil {
 		// 进程正在退出（ctx 被取消）时不能把任务判死：
 		// 它只是被中断了，应该回到队列让别的实例接着跑。
@@ -206,6 +211,19 @@ func (r *Runner) fail(ctx context.Context, taskID, msg string) {
 	_ = r.d.Store.UpdateTask(wctx, task)
 	_ = r.d.Bus.Publish(wctx, taskID, agent.Event{Kind: "error", Content: msg})
 	log.Printf("[%s] 任务 %s 失败: %s", r.d.Cfg.InstanceID, taskID, msg)
+}
+
+// verifyTask 只跑验证：不建 worktree、不改任何文件，所以不抢仓库锁。
+//
+// 返回值包成 agent.Report，是为了和修复任务共用同一段落库逻辑——
+// 两条路径各写一遍终态处理，迟早出现「一种任务忘了写 stage」这种偏差。
+func (r *Runner) verifyTask(ctx context.Context, repo string) (*agent.Report, error) {
+	start := time.Now()
+	res, err := r.fx.VerifyRepo(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	return &agent.Report{OK: res.OK, Verify: res, Elapsed: time.Since(start)}, nil
 }
 
 // markCanceled 把任务落成 canceled。

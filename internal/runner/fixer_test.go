@@ -34,7 +34,7 @@ func (f *fakeEngine) Fix(_ context.Context, repo, problem string, opts agent.Opt
 
 func (f *fakeEngine) VerifyRepo(context.Context, string) (verify.Result, error) {
 	f.verified = true
-	return verify.Result{OK: true}, nil
+	return verify.Result{OK: true, Stage: "test"}, nil
 }
 
 func (f *fakeEngine) Model() string { return "fake-model" }

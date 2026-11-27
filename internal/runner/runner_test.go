@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/broker"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/lock"
@@ -56,5 +57,45 @@ func TestHandleMissingTask(t *testing.T) {
 	r, _ := newTestRunner(t)
 	if err := r.Handle(context.Background(), queue.Job{TaskID: "不存在的任务"}); err == nil {
 		t.Fatal("读不到任务应该返回 error，否则消息会被当成处理成功而丢弃")
+	}
+}
+
+// TestHandleVerifyTask 确认 verify 任务只跑验证：不调修复引擎、不抢仓库锁。
+//
+// 这条路径以前是同步跑在 API 实例上的，现在和修复任务共用 worker，
+// 走错分支的表现是「只想验证一下，结果模型开始改代码」。
+func TestHandleVerifyTask(t *testing.T) {
+	ctx := context.Background()
+	mem := store.NewMemory()
+	eng := &fakeEngine{report: &agent.Report{OK: true}}
+
+	cfg := config.Config{InstanceID: "test"}
+	r := &Runner{
+		d:  Deps{Store: mem, Bus: broker.NewLocal(), Cfg: cfg},
+		fx: newFixer(eng, lock.NewLocal(), nil, cfg),
+	}
+
+	repo := t.TempDir()
+	task := &store.Task{ID: "t-verify", RepoPath: repo, Kind: store.TaskKindVerify, Status: store.StatusPending}
+	if err := mem.CreateTask(ctx, task); err != nil {
+		t.Fatalf("建任务失败: %v", err)
+	}
+
+	if err := r.Handle(ctx, queue.Job{TaskID: task.ID, Repo: repo}); err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if eng.gotRepo != "" {
+		t.Fatal("verify 任务不该调修复引擎")
+	}
+	if !eng.verified {
+		t.Fatal("verify 任务应该调 VerifyRepo")
+	}
+
+	got, err := mem.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("查任务失败: %v", err)
+	}
+	if got.Status != store.StatusSucceeded || got.Stage != "test" {
+		t.Fatalf("验证通过应落成 succeeded 并记下阶段，实际 status=%s stage=%q", got.Status, got.Stage)
 	}
 }

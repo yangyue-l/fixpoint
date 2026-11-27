@@ -29,7 +29,7 @@ func newAuthServer(t *testing.T, rawKeys string, cfg config.Config) *Server {
 	if cfg.Model == "" {
 		cfg.Model = "test-model"
 	}
-	return New(nil, cfg, Deps{
+	return New(cfg, Deps{
 		Store:   store.NewMemory(),
 		Bus:     broker.NewLocal(),
 		Locker:  lock.NewLocal(),

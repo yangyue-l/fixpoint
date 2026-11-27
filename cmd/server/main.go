@@ -55,7 +55,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
-		Handler: api.New(a.Engine, cfg, api.Deps{
+		Handler: api.New(cfg, api.Deps{
 			Store:    a.Store,
 			Bus:      a.Bus,
 			Locker:   a.Locker,

@@ -25,6 +25,15 @@ const (
 	StatusCanceled  Status = "canceled"
 )
 
+// 任务类型。目前只有两种：修 bug、只跑验证。
+//
+// 做成显式的列，而不是「Problem 为空就当验证」这类隐式约定：
+// 隐式约定在加第三种任务时必然出错，而且事后看库的人猜不出来。
+const (
+	TaskKindFix    = "fix"
+	TaskKindVerify = "verify"
+)
+
 // Task 是一次修复任务的完整记录。
 //
 // 同时承担三种角色：领域模型、gorm 持久化模型、HTTP 响应体。
@@ -34,6 +43,7 @@ type Task struct {
 	ID        string `json:"id" gorm:"column:id;primaryKey;size:36"`
 	RepoPath  string `json:"repo_path" gorm:"column:repo_path;size:512;not null"`
 	Problem   string `json:"problem" gorm:"column:problem;type:text;not null"`
+	Kind      string `json:"kind" gorm:"column:kind;size:16;not null;default:fix"`
 	Status    Status `json:"status" gorm:"column:status;type:varchar(16);not null"`
 	Stage     string `json:"stage" gorm:"column:stage;size:16"`
 	OK        bool   `json:"ok" gorm:"column:ok"`
@@ -48,6 +58,15 @@ type Task struct {
 	Caller    string    `json:"caller" gorm:"column:api_key;size:64"`
 	CreatedAt time.Time `json:"created_at" gorm:"column:created_at;autoCreateTime"`
 	UpdatedAt time.Time `json:"updated_at" gorm:"column:updated_at;autoUpdateTime"`
+}
+
+// KindOrFix 返回任务类型，空值按 fix 处理。
+// 老数据（kind 列加上之前写的行）和手工插入的行都会是空串。
+func (t *Task) KindOrFix() string {
+	if t.Kind == "" {
+		return TaskKindFix
+	}
+	return t.Kind
 }
 
 // Step 是 agent 执行过程中的一个可观测节点。

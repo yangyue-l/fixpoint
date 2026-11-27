@@ -46,7 +46,7 @@ func (q *recordingQueue) Close() error                                 { return 
 func TestCreateTaskPublishesJob(t *testing.T) {
 	mem := store.NewMemory()
 	q := &recordingQueue{}
-	srv := New(nil, config.Config{Model: "test-model", MaxWorkers: 2}, Deps{
+	srv := New(config.Config{Model: "test-model", MaxWorkers: 2}, Deps{
 		Store: mem, Bus: broker.NewLocal(), Locker: lock.NewLocal(), Queue: q,
 	})
 
@@ -87,12 +87,55 @@ func TestCreateTaskPublishesJob(t *testing.T) {
 	}
 }
 
+// TestVerifyRepoEnqueues 确认 /verify 不再同步执行，而是投递一个 verify 任务。
+//
+// 同步版最长要占住 API 实例 300 秒（go build + vet + test），
+// 期间同一个进程还要接提交请求和 SSE，等于被一个只读操作拖住。
+func TestVerifyRepoEnqueues(t *testing.T) {
+	mem := store.NewMemory()
+	q := &recordingQueue{}
+	srv := New(config.Config{Model: "test-model", MaxWorkers: 2}, Deps{
+		Store: mem, Bus: broker.NewLocal(), Locker: lock.NewLocal(), Queue: q,
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/v1/verify", strings.NewReader(`{"repo":"D:/tmp/x"}`))
+	req.Header.Set("Content-Type", "application/json")
+	srv.Router().ServeHTTP(w, req)
+
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("期望 202（异步），实际 %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp struct {
+		ID   string `json:"id"`
+		Kind string `json:"kind"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应失败: %v", err)
+	}
+	if resp.Kind != store.TaskKindVerify {
+		t.Fatalf("响应里的 kind 应为 verify，实际 %q", resp.Kind)
+	}
+	if len(q.jobs) != 1 || q.jobs[0].Repo != "D:/tmp/x" {
+		t.Fatalf("应投递 1 条验证任务，实际 %+v", q.jobs)
+	}
+
+	task, err := mem.GetTask(context.Background(), resp.ID)
+	if err != nil {
+		t.Fatalf("任务没落库: %v", err)
+	}
+	if task.Kind != store.TaskKindVerify {
+		t.Fatalf("落库的 kind 应为 verify，实际 %q", task.Kind)
+	}
+}
+
 // TestCreateTaskPublishFailure 覆盖投递失败：任务必须落成 failed 并返回 503。
 //
 // 不这么处理的话，任务会永远停在 pending，前端只能看到一个不动的进度条。
 func TestCreateTaskPublishFailure(t *testing.T) {
 	mem := store.NewMemory()
-	srv := New(nil, config.Config{Model: "test-model", MaxWorkers: 2}, Deps{
+	srv := New(config.Config{Model: "test-model", MaxWorkers: 2}, Deps{
 		Store: mem, Bus: broker.NewLocal(), Locker: lock.NewLocal(), Queue: failingQueue{},
 	})
 

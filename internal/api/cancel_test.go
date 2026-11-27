@@ -43,7 +43,7 @@ func (s *recordingSignal) Close() error { return nil }
 
 func newCancelServer(t *testing.T, mem *store.Memory, sig cancel.Signal) *Server {
 	t.Helper()
-	return New(nil, config.Config{Model: "test-model", MaxWorkers: 1}, Deps{
+	return New(config.Config{Model: "test-model", MaxWorkers: 1}, Deps{
 		Store:  mem,
 		Bus:    broker.NewLocal(),
 		Locker: lock.NewLocal(),
