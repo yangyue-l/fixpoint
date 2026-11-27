@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -55,6 +56,7 @@ type Server struct {
 	caseMode string
 	worker   bool
 	cfg      config.Config
+	metrics  *httpMetrics
 }
 
 // New 构造 API 服务。
@@ -97,13 +99,15 @@ func New(cfg config.Config, d Deps) *Server {
 		caseMode: d.CaseMode,
 		worker:   cfg.Worker,
 		cfg:      cfg,
+		metrics:  newHTTPMetrics(),
 	}
 }
 
 // Router 注册全部路由。
 func (s *Server) Router() *gin.Engine {
 	r := gin.New()
-	r.Use(gin.Recovery())
+	// 顺序：先兜 panic，再发请求 ID，最后记录（这样 panic 后的 500 也有 ID 和日志）
+	r.Use(gin.Recovery(), s.requestIDMiddleware(), s.accessLogMiddleware())
 
 	// /healthz 直接暴露运行模式：多实例联调时一眼看出哪个实例连了中间件、
 	// 哪个还在跑进程内实现（后者说明配置漏了，跨实例必然出问题）。
@@ -126,11 +130,14 @@ func (s *Server) Router() *gin.Engine {
 		})
 	})
 
+	// /metrics 与 /healthz 同样免鉴权：Prometheus 抓取端拿不到业务密钥。
+	// 暴露的只有计数、耗时和实例标识，不含 problem / diff 这些任务内容。
+	r.GET("/metrics", s.exposeMetrics)
+
 	v1 := r.Group("/api/v1")
 	// 顺序不能换：先鉴权再限流，否则未认证请求也能消耗配额
 	v1.Use(s.authMiddleware(), s.rateLimitMiddleware())
 	{
-
 		v1.POST("/tasks", s.createTask)
 		v1.GET("/tasks", s.listTasks)
 		v1.GET("/tasks/:id", s.getTask)
@@ -141,6 +148,27 @@ func (s *Server) Router() *gin.Engine {
 		v1.GET("/stats", s.stats)
 	}
 	return r
+}
+
+// exposeMetrics 暴露 Prometheus 文本格式的指标。
+//
+// 任务指标每次抓取都查一次库：这是有意的取舍——本进程不维护「任务总数」这类
+// 跨实例状态（维护了也会因为多实例各算一份而失真）。抓取频率通常是 15s 一次，
+// 两条 COUNT 查询的代价远低于引入一套指标聚合。
+func (s *Server) exposeMetrics(c *gin.Context) {
+	var b strings.Builder
+	s.metrics.write(&b)
+
+	if st, err := s.store.Stats(c.Request.Context()); err == nil {
+		writeTaskMetrics(&b, st)
+	} else {
+		// 库挂了也要输出 HTTP 指标：抓取端拿到半份数据，比拿到 500 有用得多
+		log.Printf("采集任务指标失败（本次只输出 HTTP 指标）: %v", err)
+	}
+
+	writeInstanceInfo(&b, s.cfg, s.bus.Mode(), s.locker.Mode(), s.queue.Mode(), s.cancel.Mode(), s.caseMode)
+	c.Header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	c.String(http.StatusOK, b.String())
 }
 
 type createTaskReq struct {

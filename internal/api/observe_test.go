@@ -1,0 +1,137 @@
+package api
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/liu/codebug/internal/broker"
+	"github.com/liu/codebug/internal/config"
+	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/queue"
+	"github.com/liu/codebug/internal/store"
+)
+
+func newObserveServer(t *testing.T) *Server {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	return New(config.Config{Model: "test-model", InstanceID: "inst-a", MaxWorkers: 1}, Deps{
+		Store:  store.NewMemory(),
+		Bus:    broker.NewLocal(),
+		Locker: lock.NewLocal(),
+		Queue:  queue.NewLocal(1, 0),
+	})
+}
+
+// TestRequestIDGenerated 确认没带请求 ID 的请求会被分配一个并回写。
+//
+// 没有这个头的话，一次跨实例请求的日志根本串不起来——
+// 排查时只能靠时间戳猜，而时间戳在并发下几乎没用。
+func TestRequestIDGenerated(t *testing.T) {
+	srv := newObserveServer(t)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/stats", nil))
+
+	got := w.Header().Get("X-Request-ID")
+	if got == "" {
+		t.Fatal("响应里应该有 X-Request-ID")
+	}
+	if len(got) != 8 {
+		t.Fatalf("自动生成的 ID 应为 8 位，实际 %q", got)
+	}
+}
+
+// TestRequestIDEchoed 确认调用方自带的 ID 会被沿用。
+// 这样前端上报的错误能和后端日志对上，不用再让用户报时间点。
+func TestRequestIDEchoed(t *testing.T) {
+	srv := newObserveServer(t)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/v1/stats", nil)
+	req.Header.Set("X-Request-ID", "abc12345")
+	srv.Router().ServeHTTP(w, req)
+
+	if got := w.Header().Get("X-Request-ID"); got != "abc12345" {
+		t.Fatalf("应沿用调用方的请求 ID，实际 %q", got)
+	}
+}
+
+// TestMetricsExposition 检查 /metrics 的文本格式与关键指标。
+func TestMetricsExposition(t *testing.T) {
+	srv := newObserveServer(t)
+	router := srv.Router()
+
+	// 打两个接口，让计数器有内容
+	for i := 0; i < 2; i++ {
+		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/v1/tasks", nil))
+	}
+	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/v1/stats", nil))
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, "text/plain") {
+		t.Fatalf("Content-Type 应是 text/plain，实际 %q", ct)
+	}
+
+	body := w.Body.String()
+	wants := []string{
+		// 计数按路由模板聚合，而不是按真实路径
+		`codebug_http_requests_total{method="GET",route="/api/v1/tasks",code="200"} 2`,
+		`codebug_http_requests_total{method="GET",route="/api/v1/stats",code="200"} 1`,
+		`codebug_http_request_duration_seconds_count{method="GET",route="/api/v1/tasks"} 2`,
+		// 任务统计来自存储层
+		`codebug_tasks_total{status="succeeded"} 0`,
+		`codebug_tasks_inflight 0`,
+		// 实例身份，多实例联调靠它对号
+		`instance="inst-a"`,
+		`bus="local"`,
+	}
+	for _, want := range wants {
+		if !strings.Contains(body, want) {
+			t.Errorf("指标里缺少 %q\n---\n%s", want, body)
+		}
+	}
+
+	// 探针与抓取本身不该进指标，否则 QPS 曲线永远是一条假的高位线
+	if strings.Contains(body, `route="/healthz"`) || strings.Contains(body, `route="/metrics"`) {
+		t.Error("healthz / metrics 不该被计数")
+	}
+}
+
+// TestMetricsUnknownRouteBucketed 确认 404 的任意路径不会各占一条时间序列。
+// 不归桶的话，一个扫描器扫几千个路径就能把指标基数打爆。
+func TestMetricsUnknownRouteBucketed(t *testing.T) {
+	srv := newObserveServer(t)
+	router := srv.Router()
+
+	for _, p := range []string{"/nope/1", "/nope/2", "/nope/3"} {
+		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", p, nil))
+	}
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	body := w.Body.String()
+
+	if !strings.Contains(body, `codebug_http_requests_total{method="GET",route="unmatched",code="404"} 3`) {
+		t.Fatalf("未匹配路由应归到 unmatched 桶，实际:\n%s", body)
+	}
+	if strings.Contains(body, "/nope/1") {
+		t.Fatal("真实路径不该出现在指标标签里")
+	}
+}
+
+// TestLabelEscaping 确认标签值里的引号和换行不会破坏文本格式。
+// 一个带引号的 INSTANCE_ID 就能让整份 /metrics 在抓取端解析失败。
+func TestLabelEscaping(t *testing.T) {
+	got := label("instance", "a\"b\\c\nd")
+	want := `instance="a\"b\\c\nd"`
+	if got != want {
+		t.Fatalf("转义不对:\n got=%s\nwant=%s", got, want)
+	}
+}

@@ -55,3 +55,34 @@ func TestMemoryCountInflight(t *testing.T) {
 		t.Fatalf("任务结束后 k1 应剩 1 个在跑，实际 %d", n)
 	}
 }
+
+// TestMemoryStatsInflight 确认 Stats 里的 inflight 与「已结束」口径分开算。
+//
+// 两者混在一起的后果是 /metrics 上的在跑任务数永远是 0——
+// 而那个数字恰恰是扩容时唯一会看的。
+func TestMemoryStatsInflight(t *testing.T) {
+	m := NewMemory()
+	ctx := context.Background()
+
+	for _, task := range []*Task{
+		{ID: "a", Status: StatusPending},
+		{ID: "b", Status: StatusRunning},
+		{ID: "c", Status: StatusSucceeded, OK: true, Steps: 4},
+		{ID: "d", Status: StatusFailed},
+	} {
+		if err := m.CreateTask(ctx, task); err != nil {
+			t.Fatalf("建任务失败: %v", err)
+		}
+	}
+
+	st, err := m.Stats(ctx)
+	if err != nil {
+		t.Fatalf("统计失败: %v", err)
+	}
+	if st.Inflight != 2 {
+		t.Fatalf("在跑任务应为 2，实际 %d", st.Inflight)
+	}
+	if st.Total != 2 || st.Succeeded != 1 || st.Failed != 1 {
+		t.Fatalf("已结束任务的统计不对: %+v", st)
+	}
+}

@@ -193,6 +193,17 @@ func (m *MySQL) Stats(ctx context.Context) (*Stats, error) {
 	if st.Total > 0 {
 		st.SuccessRate = float64(st.Succeeded) / float64(st.Total)
 	}
+
+	// 在跑的任务数单独查一次：上面那条按「已结束」过滤，减不出未结束的数量。
+	// 两条查询而不是一条 UNION，是为了让 SQL 一眼能读懂。
+	var inflight int64
+	err = m.db.WithContext(ctx).Model(&Task{}).
+		Where("status IN ?", []string{string(StatusPending), string(StatusRunning)}).
+		Count(&inflight).Error
+	if err != nil {
+		return nil, fmt.Errorf("统计在跑任务数失败: %w", err)
+	}
+	st.Inflight = inflight
 	return st, nil
 }
 

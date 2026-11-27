@@ -135,6 +135,9 @@ func (m *Memory) Stats(_ context.Context) (*Stats, error) {
 			sumSteps += int64(t.Steps)
 			sumElapsed += t.ElapsedMS
 		}
+		if t.Status == StatusPending || t.Status == StatusRunning {
+			st.Inflight++
+		}
 	}
 	if st.Total > 0 {
 		st.SuccessRate = float64(st.Succeeded) / float64(st.Total)

@@ -88,6 +88,10 @@ type Stats struct {
 	SuccessRate float64 `json:"success_rate"`
 	AvgSteps    float64 `json:"avg_steps"`
 	AvgElapsedM float64 `json:"avg_elapsed_ms"`
+	// Inflight 是还没跑完的任务数（pending + running）。
+	// 单独给一个字段而不是让调用方自己减：多实例下「有多少活在跑」是最常被问的数字，
+	// 而 Total 只统计已结束的任务，减不出来。
+	Inflight int64 `json:"inflight"`
 }
 
 // Store 是存储层的唯一契约。
