@@ -2,7 +2,9 @@
 
 模块 `github.com/liu/codebug`，Go 1.26.4，工作区 `D:/code/go_agent/code_review`。
 简历项目：gin 服务端为主体，MCP Server 与 CLI 共用同一套 agent 内核。
-技术栈：gin + eino(ADK) + gorm/MySQL + Redis + RabbitMQ；Milvus 为可选项（未接入）。
+技术栈：gin + eino(ADK) + gorm/MySQL + Redis + RabbitMQ + Milvus（REST）+ 本地 Ollama bge-m3。
+**只支持 Windows**（用户明确：先只做 Windows 平台），因此也没有 Dockerfile——
+容器跑的是 Linux 用户态，而 `run_cmd` 只会调 `cmd.exe`。
 Git 仓库已初始化（2026-11-27 首个提交 `feat: Redis 分布式锁 + Pub/Sub 替换进程内 Hub`），
 `.gitattributes` 统一 LF——避免 Windows 检出成 CRLF 后 `edit_file` 匹配失败。
 
@@ -33,7 +35,8 @@ internal/tools               5 工具(list_dir/read_file/search/edit_file/run_cm
 internal/verify              build→vet→test，失败输出压缩
 internal/workspace           worktree 生命周期 + diff(过滤二进制)
 internal/store               接口 + gorm/MySQL + 内存双实现 + 真库集成测试
-internal/runner              执行层：加锁→跑 agent→写结果→推事件（原 api.runTask）
+internal/runner              执行层：Fixer（锁+召回+引擎+存案例，三入口共用）+ Handle（队列消费）
+internal/cancel              取消信号接口 + Redis 实现 + 进程内降级
 internal/queue               任务队列接口 + RabbitMQ + 进程内降级
 internal/auth                API Key 解析 + 常量时间比对（不存明文）
 internal/ratelimit           令牌桶限流：Redis Lua 共享 / 进程内降级
@@ -44,6 +47,8 @@ internal/lock                分布式锁接口 + Redis 实现 + 进程内降级
 internal/mcpserver           官方 MCP Go SDK v1.8.0，fix_bug/verify_repo
 migrations/001_init.sql      task / task_step
 migrations/002_task_caller.sql  给 task 加 api_key 列 + (api_key,status) 索引
+migrations/003_task_kind.sql    给 task 加 kind 列（fix / verify）
+.github/workflows/ci.yml     CI：windows-latest，gofmt→build→vet→test；lint 单独 job 暂不阻塞
 docker-compose.yml           redis + mysql + rabbitmq + milvus(+etcd+minio)
 README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已知限制
 ```
@@ -111,7 +116,10 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
 3. **密钥轮换**（未开始）：支持双密钥过渡，避免换 key 就得重启。
 4. **孤儿 worktree 清理**（未开始）：worker 被 kill 会留下 worktree，
    可在启动时对本仓库 `git worktree prune`。
-5. **Linux/macOS 适配**（未开始）：worktree、路径、命令白名单都只按 Windows 调过。
+5. **golangci-lint 转阻塞**（未开始）：配置还没在本地验证过，见「环境坑」。
+6. **Linux/macOS 适配**（未开始）：只按 Windows 调过；跨平台之后才谈得上 Dockerfile。
+7. **请求日志 / Request-ID / metrics**（未开始）：现在只有 gin 默认的 debug 输出，
+   多实例下排查一次跨实例请求要靠 `INSTANCE_ID` 手工对日志。
 
 ## 五期 并发上限 + 案例召回（本轮完成）
 
@@ -143,6 +151,44 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
 - `hint` 事件既推流也落库（seq=0），否则客户端连得晚就永远看不到。
 
 
+
+## 六期 统一执行入口 + 取消 + verify 异步（本轮完成）
+
+**统一执行入口（runner.Fixer）**
+- 之前 MCP 与 CLI 直接调 `engine.Fix`，只有队列那条路有仓库锁和案例召回。
+  同一个仓库被编辑器里的 MCP 调用和后台 worker 同时改，只差一次巧合。
+- `runner.Fixer` 收口「抢锁 → 召回 → 跑引擎 → 存案例」，`Request` 里**不带 store/bus**
+  （任务记录与事件推流是 HTTP 才有的概念），三个入口才真正共用一套逻辑。
+- `Fixer.engine` 是接口（`Engine`），不是 `*agent.Engine`：这样整条链路能在测试里
+  跑完整（锁真的抢、提示真的注入、案例真的入库），不必调模型。
+- 构造函数显式判空再转接口——`*agent.Engine` 的 nil 装进接口会变成「非 nil 接口」，
+  后面 `f.engine == nil` 永远不成立，nil 指针照样被调用。
+- `app.BuildKernel` 是 CLI/MCP 的最小装配（引擎 + 锁 + 案例库），
+  连不上 Redis 只降级不退出：短命进程里「进程内锁」本就没意义，但不该因此跑不起来。
+- CLI 的进度写 stderr，stdout 留给结论和 diff（`cr fix ... > patch.diff` 才可用）。
+- 顺带改了语义：任务状态在**抢锁之前**就置 running。worker 接手即在跑，只是在排队等锁。
+
+**取消（internal/cancel）**
+- `store.StatusCanceled` 从二期就定义，但从没有任何代码写入它——状态机里挂着个死状态。
+- 光改库不够：任务可能跑在别的实例上，那个实例不轮询数据库。
+  所以取消 = 改库（拦排队中的）+ 发信号（叫停正在跑的）。
+- Redis 实现用**一个 key 兼作频道名**：`PUBLISH` 叫醒在跑的（延迟最低），
+  `SET` 留存 24h 让排队中被取出来时也能看到。只广播会丢排队窗口，只写 key 要等轮询。
+- **Watch 的顺序是先 SUBSCRIBE 再查标记**。反过来会漏掉「查完标记→信号发出→订阅生效」
+  这段窗口，而且漏得静默：任务照常跑完，用户以为取消没生效。
+- 取消**不记 failed**：取消不是失败，混进失败率会让统计和排查都变味。
+  信号与完成擦肩而过时按结果落库（宁可状态从 canceled 翻回 succeeded）。
+- API 顺序：先改库再发信号。反过来，跑任务那边收到信号去查库可能还是 running，
+  于是把自己的状态写回去，取消白点。
+- 已 canceled 幂等 200；已 succeeded/failed 返回 409。
+
+**verify 异步化**
+- `/verify` 原本同步跑，最长 300 秒压在 API 实例上——和「API 轻量、执行交给 worker」
+  矛盾，纯 API 实例（`WORKER=false`）根本不该有执行能力。
+- 任务表加 `kind`（fix/verify），`/verify` 落库+投递返回 202，runner 按 kind 分支。
+- verify 不建 worktree、不改文件，**不抢仓库锁**；结果包成 `agent.Report` 复用同一段
+  终态落库逻辑（两条路径各写一遍，迟早出现「一种任务忘了写 stage」）。
+- 顺手删掉 API 层的 `*agent.Engine`：最后一项同步执行搬走后，这层一行执行代码都没有。
 
 ## 运行方式
 
@@ -197,6 +243,9 @@ store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_
 | 案例可见性 | SSE 出现 `hint` 事件（恰好一次）；`/tasks/:id/steps` 第一条 `seq=0 kind=hint` |
 | 维度校验 | 512 维集合 + 256 维 embedder → 启动即报「请删除该集合或改用其它 CASE_COLLECTION」 |
 | 密钥不外泄 | Redis 桶名只有摘要（`codebug:rl:task:a0fccb0d`），仓库与日志无明文 |
+| 取消 | 任务跑起来 10s 后点取消 → 同一秒内 worker 收到信号中止，状态停在 canceled（`error=调用方取消`），未误判为 failed；`/healthz.cancel=redis` |
+| /verify 异步化 | HTTP 302ms 返回 202（`kind=verify`），worker 33.1s 跑完 succeeded；同步版要占住连接 30s+ |
+| MCP/CLI 共用内核 | `cr verify -repo .` 启动日志出现「仓库锁走 Redis SET NX PX」「已连接 Milvus」——和 worker 抢同一把锁 |
 
 Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保留 bug 供复跑）。
 
@@ -221,6 +270,13 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
   换 embedder 后旧集合维度不兼容，删集合或换 `CASE_COLLECTION`。
 - `D:/Cache/go-mod` 里 `segmentio/asm@v1.2.1` 曾是残缺副本，处理方式见 2026-11-27.md。
 - MCP stdio 模式下 stdout 被协议独占，日志必须走 stderr。
+- **`go install golangci-lint@latest` 在这个环境装不上**：模块解析会把传递依赖拉到
+  不兼容的版本（`gobwas/glob@v1.1.0` 没有 `syntax/ast`、`protobuf@v1.36.12` 没有
+  `internal/encoding/messageset`），换 `@v1.64.8` 也一样。所以 CI 里的 lint 只能
+  用 `golangci-lint-action`（下的是预编译二进制，不走 go install），且暂时不阻塞。
+- 新增迁移要手动执行：Docker 只在**首次建库**时跑 `migrations/`。
+  `docker exec -i codebug-mysql mysql -uroot -p<pwd> codebug < migrations/003_task_kind.sql`
+  （003 已应用，`DESC task` 里能看到 `kind varchar(16) NOT NULL DEFAULT 'fix'`）。
 
 ## 已知限制（写简历时如实说明，别包装成分布式）
 
@@ -237,4 +293,9 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
 - 并发配额是软上限：拿不到分布式锁时放行（fail open），极端情况下会短暂超出。
 - 没配 Redis 时限流按实例数放大，并发配额的锁也只在本进程内有效。
 - 锁丢失会中止任务，但已写入 worktree 的改动不会自动回滚（worktree 会被删除，主仓库无污染）。
+- 没配 Redis 时取消信号只在本实例内有效：多实例下用户点了取消、任务跑在别的实例上，
+  这次取消会静默失效（`/healthz.cancel=local` 就是这个信号）。
+- 取消与完成擦肩而过时按结果落库，状态可能从 canceled 翻回 succeeded。
+- golangci-lint 还没进阻塞门禁（CI 里 `continue-on-error`），配置未在本地验证过。
+- 只支持 Windows，因此没有 Dockerfile。
 

@@ -23,6 +23,8 @@
 | 接口裸奔、被刷爆 | API Key 鉴权（常量时间比较）+ 按调用方的令牌桶限流，提交任务单独一个更紧的桶 |
 | 一个调用方把队列堆满 | 按调用方的并发任务上限：数的是「还没跑完的任务」，不是请求速率 |
 | 同一个坑反复踩 | 修成功的案例存进 Milvus，下次开工前**用本地 bge-m3 做语义召回**，相似案例注入 prompt |
+| 用户点了取消，任务还在烧 | 取消 = 改库 + 跨实例信号：排队中的拦下，正在跑的当场中止，且**不记成失败** |
+| 一个只读的验证也能拖住整个 API | `/verify` 同样投递队列：API 实例零执行，结果落库、可取消、能推 SSE |
 
 
 
@@ -46,21 +48,25 @@ flowchart TB
         A1 --> A2["queue.Publish"]
         A0 --> A3["streamEvents<br/>SSE"]
         A3 --> A4["broker.Subscribe"]
+        A0 --> A5["cancelTask<br/>改库 + 取消信号"]
+        A5 --> A6["cancel.Request"]
     end
 
     subgraph workerW["Worker 实例 W · 纯执行"]
-        W1["queue.Consume<br/>prefetch=2"] --> W2["runner.Handle"]
+        W1["queue.Consume<br/>prefetch=2"] --> W2["runner.Handle<br/>按 kind 分支"]
         W2 --> W7["cases.Recall<br/>历史相似案例"]
         W7 --> W3["仓库锁<br/>SET NX PX + 看门狗"]
         W3 --> W4["agent 内核<br/>eino ADK"]
         W4 --> W5["verify<br/>build → vet → test"]
         W4 --> W6["broker.Publish"]
         W2 --> W8["cases.Add<br/>只存成功的"]
+        W2 -.kind=verify.-> W5
+        W9["cancel.Watch"] -.收到信号即中止.-> W4
     end
 
     subgraph mw["中间件（Docker）+ 本地模型"]
         MQ["RabbitMQ<br/>quorum 队列 + 死信"]
-        R["Redis 7<br/>Pub/Sub · 分布式锁 · 令牌桶"]
+        R["Redis 7<br/>Pub/Sub · 分布式锁 · 令牌桶 · 取消信号"]
         M["MySQL 8.4<br/>task / task_step"]
         V["Milvus 2.6<br/>案例向量库"]
         O["Ollama · bge-m3<br/>1024 维语义向量"]
@@ -81,6 +87,9 @@ flowchart TB
     A4 --> C2
     A1 --> M
     A3 --> M
+    A5 --> M
+    A6 --> R
+    R --> W9
     W3 --> R
     W7 --> O
     W8 --> O
@@ -130,6 +139,8 @@ sequenceDiagram
     W->>Q: ACK
 
     Note over Q,W: Worker 中途被 kill → 消息未 ack，重投给另一个 Worker<br/>终态检查保证不会重复执行已完成的任务
+
+    Note over U,W: POST /api/v1/tasks/:id/cancel → 库里置 canceled + Redis 取消信号<br/>正在跑的实例当场中止（不记成失败），排队中的任务被取到时直接跳过
 ```
 
 
@@ -149,12 +160,9 @@ sequenceDiagram
 | 消息队列 | amqp091-go v1.17.0 | RabbitMQ quorum 队列 + 死信队列 + prefetch 控并发 |
 | 向量库 | Milvus 2.6（REST） | 历史案例召回；**不引 gRPC SDK**，直接打 RESTful 接口 |
 | 向量模型 | Ollama + bge-m3（本地） | 1024 维多语言向量；问题描述不出本机。没模型时退化为字符 n-gram 哈希 |
-
 | MCP | modelcontextprotocol/go-sdk v1.8.0 | `fix_bug` / `verify_repo` 两个任务级工具 |
 | 测试 | miniredis v2.41.0 | 内存 Redis 做单测，真中间件做集成测试 |
-
-
-可选项（未接入）：Milvus 用于历史修复案例召回。
+| CI | GitHub Actions | 只跑 `windows-latest`：gofmt → build → vet → test |
 
 
 ---
@@ -173,7 +181,7 @@ internal/
   auth/             API Key 解析与常量时间比对
   ratelimit/        令牌桶限流（Redis Lua 共享 / 进程内降级）
   cases/            历史案例库：本地 bge-m3 向量 + Milvus REST + 哈希兜底
-  runner/           执行层：召回案例 → 加锁 → 跑 agent → 写结果 → 存案例
+  runner/           执行层：召回案例 → 加锁 → 跑 agent → 写结果 → 存案例（Fixer 三入口共用）
   queue/            任务队列接口 + RabbitMQ 实现 + 进程内降级
   agent/            eino ADK 组装、system prompt、Fix 闭环、OnEvent 回调
   tools/            5 个工具 + 越界防护 + 命令白名单
@@ -182,9 +190,11 @@ internal/
   store/            Store 接口 + gorm/MySQL + 内存双实现
   broker/           事件总线接口 + Redis Pub/Sub + 进程内降级
   lock/             分布式锁接口 + Redis 实现 + 进程内降级
+  cancel/           取消信号接口 + Redis 实现 + 进程内降级
   config/           环境变量 + .env 加载
   mcpserver/        MCP 工具实现
-migrations/         建表脚本（Docker 首启自动执行）
+migrations/         建表脚本（001 建表 / 002 调用方 / 003 任务类型）
+.github/workflows/  CI：windows-latest 上跑 gofmt → build → vet → test
 docker-compose.yml  redis:7-alpine + mysql:8.4 + rabbitmq:4-management + milvus:2.6.5(+etcd+minio)
 ```
 
@@ -196,7 +206,7 @@ docker-compose.yml  redis:7-alpine + mysql:8.4 + rabbitmq:4-management + milvus:
 ```bash
 # 1. 起中间件（MySQL 首启自动建表）
 docker compose up -d
-docker compose ps          # 三个都 healthy 再继续
+docker compose ps          # 六个都 healthy 再继续（redis/mysql/rabbitmq/milvus/etcd/minio）
 
 # 2. 配置凭据（密钥只放 .env，已在 .gitignore）
 cat > .env <<'EOF'
@@ -317,7 +327,8 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 | `GET` | `/api/v1/tasks/:id` | ✅ | 任务详情（含 diff、summary、耗时） |
 | `GET` | `/api/v1/tasks/:id/steps` | ✅ | 执行步骤（审计用） |
 | `GET` | `/api/v1/tasks/:id/events` | ✅ | **SSE 实时事件流** |
-| `POST` | `/api/v1/verify` | ✅ | 只跑 build/vet/test，不改任何文件 |
+| `POST` | `/api/v1/tasks/:id/cancel` | ✅ | 取消任务：改库 + 跨实例信号；已结束返回 409，重复取消幂等 200 |
+| `POST` | `/api/v1/verify` | ✅ | 只跑 build/vet/test，同样投递队列（202 + 任务 ID），不改任何文件 |
 | `GET` | `/api/v1/stats` | ✅ | 成功率 / 平均轮数 / 平均耗时 |
 | `GET` | `/healthz` | ❌ | 健康检查 + 运行模式（探针拿不到密钥） |
 
@@ -329,7 +340,7 @@ curl -X POST localhost:8787/api/v1/tasks \
   "repo": "D:/tmp-codebug-fixture",
   "problem": "满 200 应减 30、满 500 应减 80，但 200 和 500 没享受折扣"
 }'
-# {"events":"/api/v1/tasks/<id>/events","id":"<id>","status":"pending"}
+# {"events":"/api/v1/tasks/<id>/events","id":"<id>","kind":"fix","status":"pending"}
 
 curl -N -H "Authorization: Bearer $KEY" localhost:8789/api/v1/tasks/<id>/events
 # 换成另一个实例也照样能收到
@@ -361,6 +372,7 @@ SSE 事件类型：`history`（回放落库步骤）、`hint`（召回的历史�
 | `id` | `VARCHAR(36)` PK | 任务 ID（UUID） |
 | `repo_path` | `VARCHAR(512)` | 目标仓库绝对路径 |
 | `problem` | `TEXT` | 问题描述 |
+| `kind` | `VARCHAR(16)` | 任务类型：`fix`（修 bug）/ `verify`（只验证），默认 `fix` |
 | `status` | `VARCHAR(16)` | `pending/running/succeeded/failed/canceled` |
 | `stage` | `VARCHAR(16)` | 失败卡在哪个阶段：`build/vet/test/done` |
 | `ok` | `TINYINT(1)` | 是否通过验证 |
@@ -476,6 +488,15 @@ Redis / MySQL / RabbitMQ 挂了都必须启动失败——它们承载的是正�
 **25. 换 embedder 会在启动时被维度校验拦下。**
 从哈希（512 维）换成 bge-m3（1024 维），旧集合里的向量不能复用。不校验的话，每条写入都会失败在 Milvus 深处，报错完全看不出是「维度不匹配」。现在启动就报「集合是 512 维，当前 embedder 是 1024 维，请删集合或换 CASE_COLLECTION」。
 
+**26. 三个入口共用一条执行路径。**
+MCP、CLI、队列原本各调各的引擎：HTTP 那条有仓库锁和案例召回，编辑器里点一次 `fix_bug` 却是裸跑——同一个仓库被两个入口同时改，只差一次巧合。现在 `runner.Fixer` 是唯一入口，`Request` 里刻意不带 store / bus（任务记录与事件推流是 HTTP 才有的概念），三个入口才谈得上真正共用一套逻辑。顺带的好处是 CLI 上修好的问题会进案例库，下次 HTTP 任务能召回。
+
+**27. 取消要改库，也要发信号。**
+改库只能拦住还没被取走的任务；已经跑起来的那个在另一个实例上，它不会去轮询数据库。所以取消 = 落成 `canceled` + Redis 信号：`PUBLISH` 叫醒正在跑的实例（延迟最低），`SET` 留存 24 小时让排队中的任务被取出来时也能看到（只广播会丢掉排队窗口，只写 key 则要等下一轮轮询）。另外取消**不记成 failed**：取消不是失败，混进失败率会让统计和排查都变味。
+
+**28. 只读操作也不该同步跑。**
+`/verify` 最长 300 秒，同步执行等于把一个只读操作压到接请求的进程上，纯 API 实例（`WORKER=false`）更是根本不该有执行能力。改成任务后，API 层连 `*agent.Engine` 都不再持有——这一层一行执行代码都没有，才谈得上「API 轻量」。改完还白捡三件事：可取消、有 SSE、结果落库可查。
+
 
 
 
@@ -505,6 +526,9 @@ Fixture：`D:/tmp-codebug-fixture`，折扣边界 `>` 应为 `>=`，补丁 2 行
 | **阈值可用性** | bge-m3：相似 0.733、无关 0.443，阈值 0.62 卡在中间 |
 | **案例可见性** | SSE 里出现 `hint` 事件（恰好一次）；`/tasks/:id/steps` 第一条是 `seq=0 kind=hint` |
 | **维度校验** | 512 维集合 + 256 维 embedder → 启动即报「请删除该集合或改用其它 CASE_COLLECTION」 |
+| **取消**（任务跑起来 10s 后点取消） | 同一秒内 worker 收到信号并中止，状态停在 `canceled`（`error=调用方取消`），未误判为 `failed`；`/healthz` 的 `cancel` 字段为 `redis` |
+| **`/verify` 异步化** | HTTP 302ms 返回 202（`kind=verify`），worker 33.1s 跑完 `succeeded`；同参数的同步版本要占住连接 30s 以上 |
+| **MCP / CLI 共用内核** | `cr verify -repo .` 启动日志可见 `仓库锁走 Redis SET NX PX` 与 `已连接 Milvus`——CLI 和 worker 抢的是同一把锁 |
 
 | **密钥不外泄** | Redis 桶名只有摘要（`codebug:rl:task:a0fccb0d`），全仓库与日志中无明文 |
 | `GET /api/v1/stats` | `{"total":3,"succeeded":3,"success_rate":1,"avg_steps":6,"avg_elapsed_ms":21546}` |
@@ -517,7 +541,7 @@ go test ./...                                   # 单测，无需中间件（min
 
 # 集成测试（未设环境变量则自动跳过）
 $env:REDIS_ADDR="127.0.0.1:6379"
-go test ./internal/broker/ ./internal/lock/ -run Integration -v
+go test ./internal/broker/ ./internal/lock/ ./internal/cancel/ -run Integration -v
 
 $env:MYSQL_DSN="root:codebug123@tcp(127.0.0.1:3306)/codebug?charset=utf8mb4&parseTime=true&loc=Local"
 go test ./internal/store/ -run MySQL -v
@@ -532,7 +556,9 @@ $env:OLLAMA_URL="http://127.0.0.1:11434"
 go test ./internal/cases/ -run Ollama -v
 ```
 
-覆盖的关键行为：工具越界与命令注入拒绝、CRLF 兼容、SSE 回放/实时/回查三条路径、`done` 不重复、跨实例 Pub/Sub、锁互斥/超时/取消/防误删、看门狗续约、gorm 的 NULL 列与 `clientFoundRows` 语义、建表脚本可重放（含 002 迁移）、队列投递/消费/背压、**断连后消息重投**、毒丸消息进死信、终态任务的幂等跳过、投递失败落成 failed、密钥解析与常量时间比对、令牌桶突发/补充/隔离、**多实例共享同一份配额**、鉴权先于限流、提交桶与读桶互不连坐、并发配额按调用方隔离且终态自动释放、向量归一化与相似度排序、低分案例被过滤、案例库故障不影响修复、**真模型的语义区分能力**、维度不匹配的启动拦截。
+覆盖的关键行为：工具越界与命令注入拒绝、CRLF 兼容、SSE 回放/实时/回查三条路径、`done` 不重复、跨实例 Pub/Sub、锁互斥/超时/取消/防误删、看门狗续约、gorm 的 NULL 列与 `clientFoundRows` 语义、建表脚本可重放（含 002/003 迁移）、队列投递/消费/背压、**断连后消息重投**、毒丸消息进死信、终态任务的幂等跳过、投递失败落成 failed、密钥解析与常量时间比对、令牌桶突发/补充/隔离、**多实例共享同一份配额**、鉴权先于限流、提交桶与读桶互不连坐、并发配额按调用方隔离且终态自动释放、向量归一化与相似度排序、低分案例被过滤、案例库故障不影响修复、**真模型的语义区分能力**、维度不匹配的启动拦截、**取消信号**（跨实例送达 / 排队窗口留存 / 重复取消幂等 / 不误判为失败）、**verify 任务走队列且不碰修复引擎**、三入口共用执行内核（锁 + 召回 + 存案例）。
+
+CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：只跑 `windows-latest`，阻塞门禁是 gofmt → build → vet → test（集成测试在 CI 里没有中间件，会自动 `t.Skip`）。`golangci-lint` 单独一个 job，暂时 `continue-on-error`——它的配置还没在本地验证过（这个环境的模块解析装不上 golangci-lint），先让它跑出基线，清干净再转阻塞。
 
 
 
@@ -556,7 +582,10 @@ go test ./internal/cases/ -run Ollama -v
 - **向量模型依赖宿主机上的 Ollama**。它不在 compose 里（避免重复下载 1.2GB 模型），所以本机得先 `ollama serve`；模型没起来时案例召回会降级为关闭。
 - **bge-m3 在 CPU 上跑**，一条几百字文本几百毫秒；案例量大时写入会成为瓶颈，需要换 GPU 或异步写。
 - **并发配额是软上限**：检查与建任务靠一把分布式锁包住，锁拿不到时放行（fail open），极端情况下会短暂超出。
-- **未在 Linux 上验证**。worktree、路径、命令白名单都按 Windows 调过，跨平台还需一轮适配。
+- **取消信号在没配 Redis 时只能取消本实例上的任务**：多实例部署下用户点了取消、任务却跑在别的实例上，这次取消会静默失效。`/healthz` 的 `cancel` 字段会显示 `local`，看到它就该补 `REDIS_ADDR`。
+- **取消与完成擦肩而过时按结果落库**：状态可能从 `canceled` 翻回 `succeeded`。宁可这样，也不丢掉一次已经跑完的真实修复。
+- **golangci-lint 还没进阻塞门禁**：见「测试」一节，配置未在本地验证过，先只报告不拦合并。
+- **只支持 Windows**。worktree、路径处理、`run_cmd` 的 `cmd.exe` 白名单都按 Windows 写的；也因此没有 Dockerfile——容器跑的是 Linux 用户态，一个跑不起来的镜像只是摆设。跨平台需要一轮真正的适配。
 
 ## 路线图
 
@@ -564,7 +593,8 @@ go test ./internal/cases/ -run Ollama -v
 2. **向量写入异步化** —— 现在存在任务收尾路径上，案例多了会拖慢收尾
 3. **密钥轮换** —— 支持双密钥过渡期，避免换 key 就得重启
 4. **孤儿 worktree 自动清理** —— worker 启动时 prune 掉本仓库的失效 worktree
-5. **Linux/macOS 适配** —— 路径与命令白名单的平台差异
+5. **golangci-lint 转阻塞** —— 基线清零后摘掉 `continue-on-error`
+6. **Linux/macOS 适配** —— 路径与命令白名单的平台差异，之后才谈得上 Dockerfile
 
 
 
