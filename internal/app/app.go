@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/liu/codebug/internal/ratelimit"
 	"github.com/liu/codebug/internal/runner"
 	"github.com/liu/codebug/internal/store"
+	"github.com/liu/codebug/internal/workspace"
 )
 
 // App 是装配好的运行期依赖。
@@ -47,6 +49,10 @@ type App struct {
 // 不静默降级——配了中间件就是奔着多实例去的，悄悄退回单机版会让人排查一整晚。
 func Build(ctx context.Context, cfg config.Config) (*App, error) {
 	a := &App{Cfg: cfg, Engine: agent.New(cfg)}
+
+	// 先把上次进程被 kill 时留下的 worktree 清掉。放在这里而不是各 main 里：
+	// server 与 worker 都要做，漏一个就会出现「跑久了建不了 worktree」这种偏门故障。
+	sweepWorktrees(ctx)
 
 	st, err := openStore(ctx, cfg)
 	if err != nil {
@@ -154,6 +160,22 @@ func (a *App) Close() {
 	}
 	if a.Store != nil {
 		_ = a.Store.Close()
+	}
+}
+
+// sweepWorktrees 清理被 kill 的进程留下的 worktree。
+//
+// 门槛取 1 小时：单次任务的硬上限是 30 分钟，超过 1 小时还没收掉的
+// worktree 不可能是活着的任务。清理失败只告警——它顶多留下垃圾，
+// 不该因此让整个进程起不来。
+func sweepWorktrees(ctx context.Context) {
+	n, err := workspace.Sweep(ctx, os.TempDir(), time.Hour)
+	if err != nil {
+		log.Printf("清理遗留 worktree 失败（忽略）: %v", err)
+		return
+	}
+	if n > 0 {
+		log.Printf("已清理 %d 个遗留 worktree（上次进程被 kill 留下的）", n)
 	}
 }
 
