@@ -20,6 +20,8 @@ Git 仓库已初始化（2026-11-27 首个提交 `feat: Redis 分布式锁 + Pub
 8. 密钥只进 `.env`（已在 `.gitignore`），不进代码、文档、提交、日志。
 9. **任务派发只走队列**：`internal/api` 里禁止再出现 `go runTask(...)` 这类直接起协程执行；
    执行逻辑只在 `internal/runner`，由 `queue.Queue` 驱动。
+10. **鉴权必须排在限流之前**（gin 中间件顺序不能换）：反过来未认证请求也能消耗配额，
+    攻击者不带密钥就能把合法调用方的桶打空。密钥只以 sha256 摘要形式出现在日志与 Redis key 里。
 
 ## 已完成模块
 
@@ -33,7 +35,9 @@ internal/workspace           worktree 生命周期 + diff(过滤二进制)
 internal/store               接口 + gorm/MySQL + 内存双实现 + 真库集成测试
 internal/runner              执行层：加锁→跑 agent→写结果→推事件（原 api.runTask）
 internal/queue               任务队列接口 + RabbitMQ + 进程内降级
-internal/api                 gin 路由、SSE 推流、任务投递（已无执行逻辑）
+internal/auth                API Key 解析 + 常量时间比对（不存明文）
+internal/ratelimit           令牌桶限流：Redis Lua 共享 / 进程内降级
+internal/api                 gin 路由、SSE 推流、任务投递、鉴权与限流中间件
 internal/broker              事件总线接口 + Redis Pub/Sub + 进程内降级
 internal/lock                分布式锁接口 + Redis 实现 + 进程内降级
 internal/mcpserver           官方 MCP Go SDK v1.8.0，fix_bug/verify_repo
@@ -83,19 +87,37 @@ README.md                    架构图(mermaid) + 表说明 + 实测数据 + 已
 - **失败分两类**：handler 返回 error = 基础设施失败 → 进死信；
   任务本身没修好 → 写 store，handler 返回 nil → ack。
 
+## 四期 鉴权与限流（本轮完成）的关键设计
+
+- **密钥存储**：`API_KEYS="name:secret[:rpm[:task_rpm]],..."`，解析后立刻丢掉明文，
+  只留 sha256 摘要（`Key.ID` 取前 8 位）。`Key` 结构体里根本没有 Secret 字段，
+  所以不可能被日志打印出来。
+- **常量时间比较**：先各自 sha256 再 `subtle.ConstantTimeCompare`，
+  且遍历全部候选不提前 return（否则「第几个 key 匹配」会通过耗时泄漏）。
+- **两个桶**：`api`（通用读）与 `task`（POST /tasks）分开计数。
+  提交任务要编译整个仓库，和读接口不是一个量级，共用一个桶会让前端轮询把提交额度吃光。
+- **令牌桶用 Lua**：读令牌/算补充/扣减/写回必须原子，否则并发下双双放行。
+  时间戳由 Go 传入而非脚本取 Redis TIME——这样单测能用 miniredis 跑，
+  代价是依赖实例间时钟基本同步（对令牌桶只影响补充量小数位）。
+- **fail open**：限流脚本报错时记日志并放行。Redis 抖一下就全 503 的代价更大。
+- **`/healthz` 免鉴权**：探针拿不到密钥，要鉴权等于把服务探成下线。
+
 ## 待办（按简历价值排序）
 
-1. **鉴权与限流**（未开始）：现在 `/api/v1/*` 全裸奔，不能直接暴露公网。
-2. **Milvus 历史案例召回**（未开始）：三期，需先攒够成功样本。
-3. **孤儿 worktree 清理**（未开始）：worker 被 kill 会留下 worktree，
+1. **按调用方的并发任务上限**（未开始）：现在限的是提交速率，不是「同时在跑」；
+   需要给 task 表加调用方字段，并在 runner 侧计数。
+2. **Milvus 历史案例召回**（未开始）：需先攒够成功样本。
+3. **密钥轮换**（未开始）：支持双密钥过渡，避免换 key 就得重启。
+4. **孤儿 worktree 清理**（未开始）：worker 被 kill 会留下 worktree，
    可在启动时对本仓库 `git worktree prune`。
-4. **Linux/macOS 适配**（未开始）：worktree、路径、命令白名单都只按 Windows 调过。
+5. **Linux/macOS 适配**（未开始）：worktree、路径、命令白名单都只按 Windows 调过。
+
 
 ## 运行方式
 
 ```bash
 docker compose up -d          # redis + mysql + rabbitmq（MySQL 首次启动自动建表）
-# .env 里放 OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL / REDIS_ADDR / MYSQL_DSN / RABBITMQ_URL
+# .env 里放 OPENAI_* / REDIS_ADDR / MYSQL_DSN / RABBITMQ_URL / API_KEYS
 ./bin/cr.exe fix -repo <路径> -problem "<报错>"
 ./bin/server.exe              # :8787，默认同进程也消费队列
 ./bin/worker.exe              # 纯执行层，可起多个
@@ -103,7 +125,9 @@ docker compose up -d          # redis + mysql + rabbitmq（MySQL 首次启动自
 ```
 
 纯 API 实例：`HTTP_ADDR=:8787 INSTANCE_ID=A WORKER=false ./bin/server.exe`。
-`GET /healthz` 直接暴露 `bus` / `lock` / `queue` / `worker`，漏配一眼可见。
+调接口必须带 `Authorization: Bearer <key>`（`/healthz` 除外）。
+`GET /healthz` 直接暴露 `bus` / `lock` / `queue` / `ratelimit` / `auth`，漏配一眼可见。
+
 
 集成测试（未设环境变量自动跳过，保证没装中间件的机器 `go test ./...` 也全绿）：
 
@@ -133,6 +157,10 @@ store 集成测试用独立库 `codebug_test`，并每次重放 `migrations/001_
 | MySQL 真库 | task/task_step 建表成功，18 条步骤正常落库；`/stats` 返回 avg_steps=6、avg_elapsed_ms=20572 |
 | API/Worker 拆分 | 提交给 `WORKER=false` 的 A，由独立 `worker.exe` 执行；A 零执行，SSE 仍收 18 条事件，21.1s 完成 |
 | Worker 中途被 kill | 心跳超时后消息重投（`重投=true`），任务最终 succeeded、队列清空；同一条 SSE 跨越崩溃与重启 |
+| 鉴权 | 无密钥/错密钥 → 401 + `WWW-Authenticate`；Bearer 与 X-API-Key 都通；`/healthz` 免鉴权；SSE 也要求密钥 |
+| 限流（task_rpm=2） | 连提 3 次 → 202/202/429，`Retry-After: 30`、`retry_after_ms: 29724` |
+| 限流隔离 | 提交桶打满后 GET 仍 200；另一个 key 照常 202（不连坐） |
+| 密钥不外泄 | Redis 桶名只有摘要（`codebug:rl:task:a0fccb0d`），仓库与日志无明文 |
 
 Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保留 bug 供复跑）。
 
@@ -157,5 +185,8 @@ Fixture：`D:/tmp-codebug-fixture`（折扣边界 `>` 应为 `>=`，测完仍保
 - Worker 被 kill 会留下孤儿 worktree（重投任务会新建一个，旧的需 `git worktree prune`）。
 - 没有延迟重试：任务失败直接进死信，不做退避（需 delayed-message-exchange 插件）。
 - 消息重投会让同一条 SSE 收到两轮事件、seq 重复，靠客户端去重。
+- 鉴权只有 API Key：没有 OAuth/JWT/签名，也没有密钥轮换与过期，换 key 要重启。
+- 没有按调用方的并发任务上限：限的是提交速率，一个调用方仍可持续提交把队列堆满。
+- 没配 Redis 时限流退化为进程内，实际放行量 = 配额 × 实例数。
 - 锁丢失会中止任务，但已写入 worktree 的改动不会自动回滚（worktree 会被删除，主仓库无污染）。
 

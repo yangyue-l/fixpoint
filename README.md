@@ -20,6 +20,8 @@
 | 同一仓库被并发改写 | 仓库级 Redis 分布式锁串行化，带自动续约 |
 | 进程重启把在跑的任务弄丢 | 任务派发走 RabbitMQ，未 ack 的消息重投给别的实例 |
 | HTTP 层被重 CPU 的编译拖累 | 执行层拆成独立的 `cmd/worker`，按 CPU 单独扩容 |
+| 接口裸奔、被刷爆 | API Key 鉴权（常量时间比较）+ 按调用方的令牌桶限流，提交任务单独一个更紧的桶 |
+
 
 
 ---
@@ -36,8 +38,10 @@ flowchart TB
     end
 
     subgraph apiA["API 实例 A · gin（WORKER=false，无状态）"]
-        A1["createTask<br/>落库 + 投递<br/>202 Accepted"] --> A2["queue.Publish"]
-        A3["streamEvents<br/>SSE"] --> A4["broker.Subscribe"]
+        A0["auth → ratelimit<br/>中间件"] --> A1["createTask<br/>落库 + 投递<br/>202 Accepted"]
+        A1 --> A2["queue.Publish"]
+        A0 --> A3["streamEvents<br/>SSE"]
+        A3 --> A4["broker.Subscribe"]
     end
 
     subgraph workerW["Worker 实例 W · 纯执行"]
@@ -58,8 +62,8 @@ flowchart TB
         WT["git worktree<br/>detached HEAD"]
     end
 
-    C1 --> A1
-    C2 --> A3
+    C1 --> A0
+    C2 --> A0
     C3 -.复用内核.-> W4
     C4 -.复用内核.-> W4
     A2 --> MQ
@@ -87,7 +91,8 @@ sequenceDiagram
     participant G as Agent（eino ADK）
     participant V as verify
 
-    U->>S: POST /api/v1/tasks {repo, problem}
+    U->>S: POST /api/v1/tasks {repo, problem}<br/>Authorization: Bearer ***
+    S->>S: 鉴权（常量时间比较）→ 限流（提交桶）<br/>失败则 401 / 429，不消耗后端资源
     S->>S: 落库 status=pending
     S->>Q: Publish 任务消息（持久化）
     S-->>U: 202 {id, events 地址}
@@ -147,8 +152,10 @@ cmd/
   cr/               CLI：cr fix / cr verify
   mcp/              MCP Server（stdio）
 internal/
-  app/              组件装配（存储/Redis/队列/引擎），供两个入口复用
-  api/              gin 路由、SSE、任务投递
+  app/              组件装配（存储/Redis/队列/引擎/鉴权），供两个入口复用
+  api/              gin 路由、SSE、任务投递、鉴权与限流中间件
+  auth/             API Key 解析与常量时间比对
+  ratelimit/        令牌桶限流（Redis Lua 共享 / 进程内降级）
   runner/           执行层：加锁 → 跑 agent → 写结果 → 推事件
   queue/            任务队列接口 + RabbitMQ 实现 + 进程内降级
   agent/            eino ADK 组装、system prompt、Fix 闭环、OnEvent 回调
@@ -177,11 +184,14 @@ docker compose ps          # 三个都 healthy 再继续
 # 2. 配置凭据（密钥只放 .env，已在 .gitignore）
 cat > .env <<'EOF'
 OPENAI_BASE_URL=http://127.0.0.1:8788/v1
-OPENAI_API_KEY=你的密钥
+OPENAI_API_KEY=你的模型密钥
 OPENAI_MODEL=deepseek-v4.1-flash
 REDIS_ADDR=127.0.0.1:6379
 MYSQL_DSN=root:codebug123@tcp(127.0.0.1:3306)/codebug?charset=utf8mb4&parseTime=true&loc=Local
 RABBITMQ_URL=amqp://codebug:codebug123@127.0.0.1:5672/
+
+# 调用方凭据：name:secret[:rpm[:task_rpm]]，逗号分隔
+API_KEYS=demo:sk-demo-change-me:600:20,ci:sk-ci-change-me:120:5
 EOF
 
 # 3. 构建
@@ -194,8 +204,10 @@ go build -o bin/cr.exe     ./cmd/cr
 ./bin/cr.exe fix -repo D:/tmp/fixture -problem "..."   # 或直接用 CLI
 ```
 
-**不配中间件也能跑**：没有 `MYSQL_DSN` 用内存存储，没有 `REDIS_ADDR` 用进程内总线与锁，
-没有 `RABBITMQ_URL` 用进程内队列，只是不能多实例、重启会丢任务。降级会打日志，不会静默。
+**不配中间件也能跑**：没有 `MYSQL_DSN` 用内存存储，没有 `REDIS_ADDR` 用进程内总线/锁/限流，
+没有 `RABBITMQ_URL` 用进程内队列，没有 `API_KEYS` 就不鉴权——都能跑通，只是各自少一层保障。
+每种降级都会打日志，不会静默。
+
 
 ### 拆开 API 与 Worker
 
@@ -237,37 +249,54 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 | `RABBITMQ_URL` | 空 | 为空则任务队列退化为进程内（重启丢任务） |
 | `QUEUE_NAME` | `codebug.tasks` | 主队列名；死信队列自动为 `<队列名>.dlq` |
 | `WORKER` | `true` | 本实例是否消费队列；纯 API 实例设 `false` |
+| `API_KEYS` | 空 | `name:secret[:rpm[:task_rpm]]`，逗号分隔；为空则不鉴权（启动告警） |
+| `RATE_LIMIT_RPM` | `120` | 每个调用方每分钟的通用请求上限，`0` 表示不限 |
+| `TASK_RATE_LIMIT_RPM` | `10` | 提交任务的每分钟上限，单独一个桶 |
 | `REPO_LOCK_TTL_SEC` | `90` | 仓库锁过期时间，看门狗按 TTL/3 续约 |
 | `REPO_LOCK_WAIT_SEC` | `180` | 抢不到锁最多排队多久，超时任务失败 |
 | `SSE_POLL_SEC` | `10` | SSE 定时回查状态的间隔（Pub/Sub 无历史，需要兜底） |
-
 
 ---
 
 ## HTTP API
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| `POST` | `/api/v1/tasks` | 提交修复任务：落库 + 投递队列，返回 202 与 SSE 地址 |
-| `GET` | `/api/v1/tasks` | 任务列表（最近 50 条） |
-| `GET` | `/api/v1/tasks/:id` | 任务详情（含 diff、summary、耗时） |
-| `GET` | `/api/v1/tasks/:id/steps` | 执行步骤（审计用） |
-| `GET` | `/api/v1/tasks/:id/events` | **SSE 实时事件流** |
-| `POST` | `/api/v1/verify` | 只跑 build/vet/test，不改任何文件 |
-| `GET` | `/api/v1/stats` | 成功率 / 平均轮数 / 平均耗时 |
-| `GET` | `/healthz` | 健康检查 + 运行模式 |
+除 `/healthz` 外全部需要 API Key（`Authorization: Bearer <key>` 或 `X-API-Key: <key>`）。
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| `POST` | `/api/v1/tasks` | ✅ | 提交修复任务：落库 + 投递队列，返回 202 与 SSE 地址 |
+| `GET` | `/api/v1/tasks` | ✅ | 任务列表（最近 50 条） |
+| `GET` | `/api/v1/tasks/:id` | ✅ | 任务详情（含 diff、summary、耗时） |
+| `GET` | `/api/v1/tasks/:id/steps` | ✅ | 执行步骤（审计用） |
+| `GET` | `/api/v1/tasks/:id/events` | ✅ | **SSE 实时事件流** |
+| `POST` | `/api/v1/verify` | ✅ | 只跑 build/vet/test，不改任何文件 |
+| `GET` | `/api/v1/stats` | ✅ | 成功率 / 平均轮数 / 平均耗时 |
+| `GET` | `/healthz` | ❌ | 健康检查 + 运行模式（探针拿不到密钥） |
 
 ```bash
-curl -X POST localhost:8787/api/v1/tasks -H 'Content-Type: application/json' -d '{
+KEY='sk-demo-change-me'
+
+curl -X POST localhost:8787/api/v1/tasks \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{
   "repo": "D:/tmp-codebug-fixture",
   "problem": "满 200 应减 30、满 500 应减 80，但 200 和 500 没享受折扣"
 }'
 # {"events":"/api/v1/tasks/<id>/events","id":"<id>","status":"pending"}
 
-curl -N localhost:8789/api/v1/tasks/<id>/events   # 换成另一个实例也照样能收到
+curl -N -H "Authorization: Bearer $KEY" localhost:8789/api/v1/tasks/<id>/events
+# 换成另一个实例也照样能收到
 ```
 
 SSE 事件类型：`history`（回放落库步骤）、`think`、`tool_call`、`tool_result`、`error`、`done`。
+
+错误响应：
+
+| 状态码 | 场景 | 关键头 |
+|---|---|---|
+| `401` | 没带密钥 / 密钥不对 | `WWW-Authenticate: Bearer realm="codebug"` |
+| `429` | 超出该调用方的令牌桶配额 | `Retry-After: <秒>`，响应体含 `retry_after_ms` |
+| `503` | 任务投递失败（broker 不可用） | 任务已落成 `failed`，不会挂在 pending |
+
 
 ---
 
@@ -358,6 +387,22 @@ prompt 里写「不要改测试」是建议，工具层直接拒绝写 `*_test.g
 **13. 进程退出时把任务交还队列，而不是判死。**
 优雅关闭时正在跑的任务会被中断。这时不能把任务标成 failed —— 它没做错什么。正确做法是 `Nack(requeue=true)`，让别的实例接手；即使任务其实已经跑完，重投也会被终态检查挡掉。
 
+**14. 密钥比较必须常量时间，且不提前 return。**
+用 `==` 逐字节比较，攻击者能靠响应时间差一个字符一个字符猜出密钥。这里先各自 sha256 再 `subtle.ConstantTimeCompare`，顺带让密钥长度也不再泄漏；遍历全部候选只累积结果、不命中就返回，避免「第几个 key 匹配」通过耗时暴露。日志与限流桶里只用摘要前缀，明文密钥不落任何地方。
+
+**15. 鉴权必须排在限流之前。**
+反过来的话，未认证请求也会消耗配额 —— 攻击者不带密钥就能把合法调用方的桶打空，限流反而成了放大器。顺序错了比没有限流更糟。
+
+**16. 两个桶，不是一个。**
+`POST /tasks` 一次要起 worktree 并编译整个仓库，和「查一下任务列表」不是一个量级。共用一个桶的话，前端轮询几次就把提交额度吃光了。所以通用桶和提交桶分开，各自独立计数。
+
+**17. 令牌桶放 Redis，用 Lua 保证原子。**
+读令牌、算补充、扣减、写回如果分开发命令，两个并发请求会读到同一个旧值、双双放行——限流器在高并发下直接失效。Redis 单线程执行脚本，天然把这四步合成一个原子操作。用令牌桶而不是固定窗口，是因为固定窗口在边界会放行两倍流量（59 秒打满 + 61 秒再打满），对提交任务这种贵操作是致命的。
+
+**18. 限流器故障时放行，不是拒绝。**
+Redis 抖一下就把整个 API 变成 503，代价比短暂失去限流大得多。所以脚本报错时记日志并放行（fail open）。这是可用性优先的取舍，不是疏忽——真要严格，应该让 Redis 成为硬依赖并在启动时就拒绝服务。
+
+
 
 ---
 
@@ -375,7 +420,12 @@ Fixture：`D:/tmp-codebug-fixture`，折扣边界 `>` 应为 `>=`，补丁 2 行
 | **看门狗续约** | TTL=1s，持有 2.5s 后锁仍在，剩余 TTL 826ms |
 | **API / Worker 拆分** | 提交给 `WORKER=false` 的实例 A，由独立 `worker.exe` 执行；A 全程零执行，SSE 仍收到 18 条事件，21.1s 完成 |
 | **Worker 中途被 kill** | 未 ack 的消息在心跳超时后重投（日志 `重投=true`），任务最终 `succeeded`、队列清空；同一条 SSE 连接跨越了崩溃与重启 |
-| `GET /api/v1/stats` | `{"total":1,"succeeded":1,"success_rate":1,"avg_steps":6,"avg_elapsed_ms":20572}` |
+| **鉴权** | 无密钥 / 错误密钥 → 401 + `WWW-Authenticate`；`Bearer` 与 `X-API-Key` 两种写法都通；`/healthz` 免鉴权 |
+| **限流**（demo key `task_rpm=2`） | 连续提交 3 次 → 202 / 202 / 429，`Retry-After: 30`、`retry_after_ms: 29724` |
+| **限流隔离** | 提交桶打满后 `GET /tasks` 仍 200；另一个调用方 `ci` 照常 202（不连坐） |
+| **密钥不外泄** | Redis 桶名只有摘要（`codebug:rl:task:a0fccb0d`），全仓库与日志中无明文 |
+| `GET /api/v1/stats` | `{"total":3,"succeeded":3,"success_rate":1,"avg_steps":6,"avg_elapsed_ms":21546}` |
+
 
 ## 测试
 
@@ -393,7 +443,8 @@ $env:RABBITMQ_URL="amqp://codebug:codebug123@127.0.0.1:5672/"
 go test ./internal/queue/ -run Integration -v
 ```
 
-覆盖的关键行为：工具越界与命令注入拒绝、CRLF 兼容、SSE 回放/实时/回查三条路径、`done` 不重复、跨实例 Pub/Sub、锁互斥/超时/取消/防误删、看门狗续约、gorm 的 NULL 列与 `clientFoundRows` 语义、建表脚本可重放、队列投递/消费/背压、**断连后消息重投**、毒丸消息进死信、终态任务的幂等跳过、投递失败落成 failed。
+覆盖的关键行为：工具越界与命令注入拒绝、CRLF 兼容、SSE 回放/实时/回查三条路径、`done` 不重复、跨实例 Pub/Sub、锁互斥/超时/取消/防误删、看门狗续约、gorm 的 NULL 列与 `clientFoundRows` 语义、建表脚本可重放、队列投递/消费/背压、**断连后消息重投**、毒丸消息进死信、终态任务的幂等跳过、投递失败落成 failed、密钥解析与常量时间比对、令牌桶突发/补充/隔离、**多实例共享同一份配额**、鉴权先于限流、提交桶与读桶互不连坐。
+
 
 
 ---
@@ -408,16 +459,20 @@ go test ./internal/queue/ -run Integration -v
 - **Worker 被 kill 会留下孤儿 worktree**。重投的任务会新建一个 worktree 正常跑完，但被杀那次留下的临时目录和 `git worktree` 注册项要手工 `git worktree prune` 清理。
 - **没有延迟重试**。任务失败直接进死信队列，不做退避重试（RabbitMQ 原生延迟需要 `delayed-message-exchange` 插件）。
 - **消息重投会让同一条 SSE 连接收到两轮事件**，`seq` 会重复。客户端按 `seq` 去重即可，服务端不做跨执行的去重。
-- **没有鉴权**。这是单机 demo，`/api/v1/*` 全部裸奔，别直接暴露到公网。
+- **鉴权只有 API Key**。没有 OAuth / JWT / 签名，也不做密钥轮换与过期；密钥变更需要改配置重启。
+- **没有按调用方的并发任务上限**。限流限制的是「请求速率」，不是「同时在跑的任务数」——一个调用方仍可以持续提交把队列堆满（只是速率被压到 `task_rpm`）。
+- **没配 Redis 时限流会退化成进程内**，实际放行量 = 配额 × 实例数。多实例部署必须配 Redis。
 - **没有历史案例召回**。Milvus 那一层还没做，需要先攒够成功样本。
 - **未在 Linux 上验证**。worktree、路径、命令白名单都按 Windows 调过，跨平台还需一轮适配。
 
 ## 路线图
 
-1. **鉴权与限流** —— API Key + 每仓库并发上限
+1. **按调用方的并发任务上限** —— 限住「同时在跑」而不只是「提交速率」，需要给 `task` 表加调用方字段
 2. **Milvus 历史案例召回** —— 成功修复的 diff 作为案例库，新任务先召回相似案例再动手
-3. **孤儿 worktree 自动清理** —— worker 启动时 prune 掉本仓库的失效 worktree
-4. **Linux/macOS 适配** —— 路径与命令白名单的平台差异
+3. **密钥轮换** —— 支持双密钥过渡期，避免换 key 就得重启
+4. **孤儿 worktree 自动清理** —— worker 启动时 prune 掉本仓库的失效 worktree
+5. **Linux/macOS 适配** —— 路径与命令白名单的平台差异
+
 
 
 ---
