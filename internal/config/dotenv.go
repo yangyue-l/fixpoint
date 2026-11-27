@@ -2,7 +2,6 @@ package config
 
 import (
 	"bufio"
-	"log"
 	"os"
 	"strings"
 )
@@ -16,6 +15,10 @@ import (
 //   - 文件不存在就静默跳过，不报错。
 //
 // 密钥只放 .env，且 .env 在 .gitignore 里——绝不写进仓库和文档。
+//
+// 这里刻意不打印「已加载 N 项」：它发生在日志装配（logging.Setup）之前，
+// 打了就是一行纯文本混进 JSON 日志流里，采集端按行解析时会报错。
+// 调用方在装配完日志之后自己打一行即可。
 func LoadDotEnv(paths ...string) string {
 	if len(paths) == 0 {
 		paths = []string{".env"}
@@ -26,7 +29,6 @@ func LoadDotEnv(paths ...string) string {
 			continue
 		}
 		sc := bufio.NewScanner(f)
-		n := 0
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
 			if line == "" || strings.HasPrefix(line, "#") {
@@ -41,13 +43,9 @@ func LoadDotEnv(paths ...string) string {
 			if key == "" || os.Getenv(key) != "" {
 				continue
 			}
-			if err := os.Setenv(key, val); err != nil {
-				continue
-			}
-			n++
+			_ = os.Setenv(key, val)
 		}
 		_ = f.Close()
-		log.Printf("已加载 %s（%d 项）", p, n)
 		return p
 	}
 	return ""

@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -23,10 +24,13 @@ import (
 )
 
 func main() {
-	config.LoadDotEnv(".env")
+	envPath := config.LoadDotEnv(".env")
 	cfg := config.Load()
 	// 日志在读完配置后再装配：级别与格式来自配置
 	logging.Setup(cfg.LogLevel, cfg.LogFormat)
+	if envPath != "" {
+		slog.Info("已加载本地配置", "path", envPath)
+	}
 	if err := cfg.Validate(); err != nil {
 		log.Fatal("未设置 OPENAI_API_KEY，无法调用模型")
 	}
@@ -38,7 +42,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化失败: %v", err)
 	}
-	defer a.Close()
 
 	// 执行层：默认与 HTTP 同进程，WORKER=false 时只接 HTTP
 	runCtx, cancelRun := context.WithCancel(context.Background())
@@ -84,7 +87,11 @@ func main() {
 		cfg.HTTPAddr, cfg.InstanceID, cfg.Model, cfg.MaxWorkers,
 		a.Bus.Mode(), a.Locker.Mode(), a.Queue.Mode(), cfg.Worker)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		// 显式关闭而不是 defer：log.Fatalf 会直接 os.Exit，defer 不会跑，
+		// 而 Close 要把案例库的异步写队列排空。
+		a.Close()
 		log.Fatalf("服务异常退出: %v", err)
 	}
+	a.Close()
 	log.Println("已退出")
 }

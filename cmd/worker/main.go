@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -28,10 +29,13 @@ import (
 )
 
 func main() {
-	config.LoadDotEnv(".env")
+	envPath := config.LoadDotEnv(".env")
 	cfg := config.Load()
 	cfg.Worker = true // worker 二进制的唯一职责就是消费
 	logging.Setup(cfg.LogLevel, cfg.LogFormat)
+	if envPath != "" {
+		slog.Info("已加载本地配置", "path", envPath)
+	}
 
 	if err := cfg.Validate(); err != nil {
 		log.Fatal("未设置 OPENAI_API_KEY，无法调用模型")
@@ -44,7 +48,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化失败: %v", err)
 	}
-	defer a.Close()
 
 	metricsSrv := startMetricsServer(cfg, a)
 
@@ -57,6 +60,10 @@ func main() {
 		defer cancel()
 		_ = metricsSrv.Shutdown(shutCtx)
 	}
+
+	// 显式关闭而不是 defer：log.Fatalf 会直接 os.Exit，defer 不会跑，
+	// 而 Close 要把案例库的异步写队列排空——不排空就等于每次异常退出都丢案例。
+	a.Close()
 	if runErr != nil {
 		log.Fatalf("执行层退出: %v", runErr)
 	}

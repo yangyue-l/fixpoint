@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -118,6 +119,13 @@ func New(cfg config.Config, d Deps) *Server {
 
 // Router 注册全部路由。
 func (s *Server) Router() *gin.Engine {
+	// 默认 release 模式：debug 模式会把整张路由表打到 **stdout**，
+	// 既污染日志采集（我们只收 stderr），也把内部路径暴露给能看到进程输出的人。
+	// 显式设了 GIN_MODE、或测试里设了 TestMode 时不干预。
+	if gin.Mode() == gin.DebugMode && os.Getenv(gin.EnvGinMode) == "" {
+		gin.SetMode(gin.ReleaseMode)
+	}
+
 	r := gin.New()
 	// 顺序：先兜 panic → 发请求 ID → 接上追踪链路 → 记录访问日志。
 	// 记录放最后是因为它要读到前面两步塞进 context 的标识。
