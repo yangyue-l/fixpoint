@@ -59,6 +59,7 @@ func main() {
 			Store:    a.Store,
 			Bus:      a.Bus,
 			Locker:   a.Locker,
+			Cancel:   a.Cancel,
 			Queue:    a.Queue,
 			Keys:     a.Keys,
 			Limiter:  a.Limiter,

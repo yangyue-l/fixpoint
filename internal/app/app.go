@@ -17,6 +17,7 @@ import (
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/auth"
 	"github.com/liu/codebug/internal/broker"
+	"github.com/liu/codebug/internal/cancel"
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/lock"
@@ -32,6 +33,7 @@ type App struct {
 	Store   store.Store
 	Bus     broker.Bus
 	Locker  lock.Locker
+	Cancel  cancel.Signal
 	Queue   queue.Queue
 	Keys    *auth.Set
 	Limiter ratelimit.Limiter
@@ -60,6 +62,7 @@ func Build(ctx context.Context, cfg config.Config) (*App, error) {
 	a.rdb = rdb
 	a.Bus = buildBus(cfg, rdb)
 	a.Locker = buildLocker(cfg, rdb)
+	a.Cancel = buildCancel(cfg, rdb)
 	a.Limiter = buildLimiter(cfg, rdb)
 
 	keys, err := buildKeys(cfg)
@@ -129,6 +132,7 @@ func (a *App) Runner() *runner.Runner {
 		Store:  a.Store,
 		Bus:    a.Bus,
 		Locker: a.Locker,
+		Cancel: a.Cancel,
 		Cases:  a.Cases,
 		Cfg:    a.Cfg,
 	})
@@ -138,6 +142,9 @@ func (a *App) Runner() *runner.Runner {
 func (a *App) Close() {
 	if a.Cases != nil {
 		_ = a.Cases.Close()
+	}
+	if a.Cancel != nil {
+		_ = a.Cancel.Close()
 	}
 	if a.Queue != nil {
 		_ = a.Queue.Close()
@@ -223,6 +230,18 @@ func buildQueue(cfg config.Config) (queue.Queue, error) {
 	}
 	log.Printf("已连接 RabbitMQ（队列 %s，prefetch=%d）", cfg.QueueName, cfg.MaxWorkers)
 	return q, nil
+}
+
+// buildCancel 按是否连上 Redis 组装取消信号。
+//
+// 降级后果必须说清楚：进程内实现只能取消本实例上的任务。
+// 多实例部署下用户点了取消、任务却跑在别的实例上，这次取消就静默失效了。
+func buildCancel(cfg config.Config, rdb *redis.Client) cancel.Signal {
+	if rdb == nil {
+		log.Println("未配置 REDIS_ADDR：取消信号退化为进程内实现（只能取消本实例上的任务）")
+		return cancel.NewLocal()
+	}
+	return cancel.NewRedis(rdb, cancel.RedisOptions{Prefix: cfg.RedisPrefix})
 }
 
 // buildLimiter 按是否连上 Redis 组装限流器。

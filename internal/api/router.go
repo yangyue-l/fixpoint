@@ -17,6 +17,7 @@ import (
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/auth"
 	"github.com/liu/codebug/internal/broker"
+	"github.com/liu/codebug/internal/cancel"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/lock"
 	"github.com/liu/codebug/internal/queue"
@@ -37,6 +38,8 @@ type Deps struct {
 
 	Keys    *auth.Set         // 为空表示不启用鉴权
 	Limiter ratelimit.Limiter // 为空则退化为进程内限流
+	// Cancel 是跨实例的取消信号。为空则退化为进程内实现。
+	Cancel cancel.Signal
 	// CaseMode 是历史案例库的实现名（off / milvus），仅用于 /healthz 展示。
 	CaseMode string
 }
@@ -50,6 +53,7 @@ type Server struct {
 	queue    queue.Queue
 	keys     *auth.Set
 	limiter  ratelimit.Limiter
+	cancel   cancel.Signal
 	caseMode string
 	worker   bool
 	cfg      config.Config
@@ -75,6 +79,9 @@ func New(engine *agent.Engine, cfg config.Config, d Deps) *Server {
 	if d.Keys == nil {
 		d.Keys = auth.New(nil)
 	}
+	if d.Cancel == nil {
+		d.Cancel = cancel.NewLocal()
+	}
 	if d.CaseMode == "" {
 		d.CaseMode = "off"
 	}
@@ -86,6 +93,7 @@ func New(engine *agent.Engine, cfg config.Config, d Deps) *Server {
 		queue:    d.Queue,
 		keys:     d.Keys,
 		limiter:  d.Limiter,
+		cancel:   d.Cancel,
 		caseMode: d.CaseMode,
 		worker:   cfg.Worker,
 		cfg:      cfg,
@@ -109,6 +117,7 @@ func (s *Server) Router() *gin.Engine {
 			"lock":      s.locker.Mode(),
 			"queue":     s.queue.Mode(),
 			"ratelimit": s.limiter.Mode(),
+			"cancel":    s.cancel.Mode(),
 			"auth":      s.keys.Len() > 0,
 			"cases":     s.caseMode,
 			"worker":    s.worker,
@@ -127,6 +136,7 @@ func (s *Server) Router() *gin.Engine {
 		v1.GET("/tasks/:id", s.getTask)
 		v1.GET("/tasks/:id/steps", s.listSteps)
 		v1.GET("/tasks/:id/events", s.streamEvents)
+		v1.POST("/tasks/:id/cancel", s.cancelTask)
 		v1.POST("/verify", s.verifyRepo)
 		v1.GET("/stats", s.stats)
 	}
@@ -253,6 +263,59 @@ func (s *Server) getTask(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, task)
+}
+
+// cancelTask 取消一个任务。
+//
+// 两件事必须都做，缺一不可：
+//   - 改库：拦住还在队列里排队的任务（worker 取到时会看到终态直接跳过）
+//   - 发信号：叫停正在跑的实例。它此刻可能正在改文件、跑 go test，
+//     光改库它根本看不见
+//
+// 顺序是「先改库再发信号」：反过来的话，跑任务那边收到信号时查库可能还是
+// running，于是把自己的状态写回去，取消就白点了。
+func (s *Server) cancelTask(c *gin.Context) {
+	id := c.Param("id")
+	ctx := c.Request.Context()
+
+	task, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "任务不存在"})
+		return
+	}
+
+	switch task.Status {
+	case store.StatusCanceled:
+		// 幂等：用户手抖点两次、客户端重试，都不该报错
+		c.JSON(http.StatusOK, gin.H{"id": id, "status": task.Status})
+		return
+	case store.StatusSucceeded, store.StatusFailed:
+		c.JSON(http.StatusConflict, gin.H{
+			"error":  "任务已结束，无法取消",
+			"id":     id,
+			"status": task.Status,
+		})
+		return
+	}
+
+	task.Status = store.StatusCanceled
+	task.Error = "调用方取消"
+	if err := s.store.UpdateTask(ctx, task); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	// 信号发不出去不回滚状态：库里已是终态，任务再被取到也不会跑；
+	// 只有「正在跑的那个」可能还在烧，所以这里如实记录而不是假装成功。
+	if err := s.cancel.Request(ctx, id); err != nil {
+		log.Printf("任务 %s 已标记取消，但取消信号发送失败（在跑的实例可能继续执行）: %v", id, err)
+	}
+
+	// 让已经连上的 SSE 立刻收尾，不必等到下一次状态回查
+	_ = s.bus.Finish(ctx, id)
+
+	log.Printf("任务 %s 被调用方取消", id)
+	c.JSON(http.StatusOK, gin.H{"id": id, "status": task.Status})
 }
 
 func (s *Server) listTasks(c *gin.Context) {

@@ -14,10 +14,12 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sync/atomic"
 	"time"
 
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/broker"
+	"github.com/liu/codebug/internal/cancel"
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/lock"
@@ -35,6 +37,7 @@ type Deps struct {
 	Store  store.Store
 	Bus    broker.Bus
 	Locker lock.Locker
+	Cancel cancel.Signal
 	Cases  cases.Store
 	Cfg    config.Config
 }
@@ -102,6 +105,23 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 	task.RepoPath = repo
 	_ = r.d.Store.UpdateTask(runCtx, task)
 
+	// 取消监听。为什么不能只靠 API 改库：任务可能正跑在别的实例上，
+	// 那个实例根本不会去轮询数据库，只能靠信号叫停。
+	var canceledByCaller atomic.Bool
+	if r.d.Cancel != nil {
+		ch, stop := r.d.Cancel.Watch(runCtx, task.ID)
+		defer stop()
+		go func() {
+			select {
+			case <-ch:
+				canceledByCaller.Store(true)
+				log.Printf("[%s] 任务 %s 收到取消信号，中止执行", r.d.Cfg.InstanceID, task.ID)
+				cancel()
+			case <-runCtx.Done():
+			}
+		}()
+	}
+
 	start := time.Now()
 	rep, err := r.fx.Fix(runCtx, Request{
 		Repo:          repo,
@@ -129,8 +149,21 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 		if ctx.Err() != nil {
 			return fmt.Errorf("任务 %s 执行被中断，等待重投: %w", task.ID, err)
 		}
+		// 调用方取消不是失败：记成 failed 会污染成功率统计，
+		// 而且下次有人看统计时会以为这条是真跑挂了。
+		if canceledByCaller.Load() {
+			r.markCanceled(runCtx, task)
+			return nil
+		}
 		r.fail(runCtx, task.ID, err.Error())
 		return nil
+	}
+
+	// 取消信号与任务完成擦肩而过的情况：结果已经拿到，就按结果写。
+	// 让任务从 canceled 翻回 succeeded 看着别扭，但比丢掉一次真实修复要好，
+	// 何况调用方本来就想要这个结果，只是手快点早了。
+	if canceledByCaller.Load() {
+		log.Printf("[%s] 任务 %s 在取消信号到达前已完成，按实际结果落库", r.d.Cfg.InstanceID, task.ID)
 	}
 
 	// 终态必须落库：用不会被任务取消影响的 context
@@ -173,6 +206,20 @@ func (r *Runner) fail(ctx context.Context, taskID, msg string) {
 	_ = r.d.Store.UpdateTask(wctx, task)
 	_ = r.d.Bus.Publish(wctx, taskID, agent.Event{Kind: "error", Content: msg})
 	log.Printf("[%s] 任务 %s 失败: %s", r.d.Cfg.InstanceID, taskID, msg)
+}
+
+// markCanceled 把任务落成 canceled。
+//
+// 不复用 fail()：取消不是失败。任务确实没跑完，但它不是「出错了」——
+// 混进失败率里会让统计和排查都变味。
+func (r *Runner) markCanceled(ctx context.Context, task *store.Task) {
+	wctx, cancel := writeCtx(ctx)
+	defer cancel()
+
+	task.Status = store.StatusCanceled
+	task.Error = "调用方取消"
+	_ = r.d.Store.UpdateTask(wctx, task)
+	log.Printf("[%s] 任务 %s 已按调用方要求中止", r.d.Cfg.InstanceID, task.ID)
 }
 
 // writeCtx 返回一个不会被任务取消影响、但仍有超时的 context。
