@@ -17,6 +17,11 @@ type fakeCases struct {
 	recallErr error
 	added     []cases.Case
 	addErr    error
+
+	deleted      []string
+	deleteBefore []time.Time
+	deleteCount  int64
+	deleteErr    error
 }
 
 func (f *fakeCases) Add(_ context.Context, c cases.Case) error {
@@ -26,6 +31,16 @@ func (f *fakeCases) Add(_ context.Context, c cases.Case) error {
 
 func (f *fakeCases) Recall(context.Context, string, int) ([]cases.Case, error) {
 	return f.recall, f.recallErr
+}
+
+func (f *fakeCases) Delete(_ context.Context, id string) (int64, error) {
+	f.deleted = append(f.deleted, id)
+	return f.deleteCount, f.deleteErr
+}
+
+func (f *fakeCases) DeleteBefore(_ context.Context, cutoff time.Time) (int64, error) {
+	f.deleteBefore = append(f.deleteBefore, cutoff)
+	return f.deleteCount, f.deleteErr
 }
 
 func (f *fakeCases) Mode() string { return "fake" }
@@ -120,4 +135,57 @@ func TestSaveCaseErrorIsIgnored(t *testing.T) {
 
 	// 不 panic、不返回错误就是通过——任务已经成功了，不该因为写案例库失败而改判
 	r.saveCase(context.Background(), Request{CaseID: "t2"}, &agent.Report{OK: true})
+}
+
+// TestPruneCasesOnce 确认保留期换算成正确的截止时间。
+// 算错方向（比如 +90 天）的后果是「把今天的案例全删了」，而且悄无声息。
+func TestPruneCasesOnce(t *testing.T) {
+	fc := &fakeCases{deleteCount: 3}
+	r := New(Deps{
+		Cases: fc,
+		Cfg: config.Config{
+			InstanceID:        "test",
+			MilvusAddr:        "127.0.0.1:19530", // 非空即视为启用
+			CaseRetentionDays: 90,
+		},
+	})
+
+	r.pruneCasesOnce(context.Background())
+
+	if len(fc.deleteBefore) != 1 {
+		t.Fatalf("应该清理 1 次，实际 %d 次", len(fc.deleteBefore))
+	}
+	want := time.Now().AddDate(0, 0, -90)
+	if diff := fc.deleteBefore[0].Sub(want); diff > time.Minute || diff < -time.Minute {
+		t.Fatalf("截止时间算错了: 实际 %s，期望约 %s", fc.deleteBefore[0], want)
+	}
+}
+
+// TestPruneCasesDisabled 覆盖两种「不该清理」的情况：保留期 0、案例库没启用。
+func TestPruneCasesDisabled(t *testing.T) {
+	cases := map[string]config.Config{
+		"保留期为 0": {InstanceID: "test", MilvusAddr: "127.0.0.1:19530", CaseRetentionDays: 0},
+		"未启用案例库": {InstanceID: "test", CaseRetentionDays: 90},
+		"两者都不满足": {InstanceID: "test"},
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			fc := &fakeCases{deleteCount: 1}
+			r := New(Deps{Cases: fc, Cfg: cfg})
+			r.pruneCasesOnce(context.Background())
+			if len(fc.deleteBefore) != 0 {
+				t.Fatalf("不该清理，实际删了 %d 次", len(fc.deleteBefore))
+			}
+		})
+	}
+}
+
+// TestPruneCasesErrorIsLogged 确认清理失败不会 panic，下个周期还会再试。
+func TestPruneCasesErrorIsLogged(t *testing.T) {
+	fc := &fakeCases{deleteErr: errors.New("milvus down")}
+	r := New(Deps{Cases: fc, Cfg: config.Config{
+		InstanceID: "test", MilvusAddr: "127.0.0.1:19530", CaseRetentionDays: 30,
+	}})
+
+	r.pruneCasesOnce(context.Background()) // 不 panic 即通过
 }

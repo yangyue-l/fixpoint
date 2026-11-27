@@ -18,6 +18,7 @@ import (
 	"github.com/liu/codebug/internal/auth"
 	"github.com/liu/codebug/internal/broker"
 	"github.com/liu/codebug/internal/cancel"
+	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/lock"
 	"github.com/liu/codebug/internal/queue"
@@ -40,6 +41,8 @@ type Deps struct {
 	Limiter ratelimit.Limiter // 为空则退化为进程内限流
 	// Cancel 是跨实例的取消信号。为空则退化为进程内实现。
 	Cancel cancel.Signal
+	// Cases 是案例库，只用于下架接口；为空则退化为空实现（下架直接拒绝）。
+	Cases cases.Store
 	// CaseMode 是历史案例库的实现名（off / milvus），仅用于 /healthz 展示。
 	CaseMode string
 }
@@ -57,6 +60,7 @@ type Server struct {
 	worker   bool
 	cfg      config.Config
 	metrics  *httpMetrics
+	cases    cases.Store
 }
 
 // New 构造 API 服务。
@@ -85,6 +89,9 @@ func New(cfg config.Config, d Deps) *Server {
 	if d.Cancel == nil {
 		d.Cancel = cancel.NewLocal()
 	}
+	if d.Cases == nil {
+		d.Cases = cases.Noop{}
+	}
 	if d.CaseMode == "" {
 		d.CaseMode = "off"
 	}
@@ -100,6 +107,7 @@ func New(cfg config.Config, d Deps) *Server {
 		worker:   cfg.Worker,
 		cfg:      cfg,
 		metrics:  newHTTPMetrics(),
+		cases:    d.Cases,
 	}
 }
 
@@ -145,6 +153,7 @@ func (s *Server) Router() *gin.Engine {
 		v1.GET("/tasks/:id/events", s.streamEvents)
 		v1.POST("/tasks/:id/cancel", s.cancelTask)
 		v1.POST("/verify", s.verifyRepo)
+		v1.DELETE("/cases/:id", s.deleteCase)
 		v1.GET("/stats", s.stats)
 	}
 	return r
@@ -367,6 +376,34 @@ func (s *Server) listSteps(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": steps})
+}
+
+// deleteCase 下架一条案例。
+//
+// 为什么必须有这个接口：案例会被当成「下次遇到类似问题的参考答案」塞进 prompt。
+// 一条修错了的案例会持续污染后续所有相似任务，而人能做的只有干看着——
+// 除非系统允许把它撤掉。案例 ID 就是当初那条任务的 ID，调用方不用另找。
+func (s *Server) deleteCase(c *gin.Context) {
+	if s.caseMode == "off" {
+		// 空实现删不掉任何东西，回 200 就是在撒谎
+		c.JSON(http.StatusConflict, gin.H{"error": "案例库未启用（未配置 MILVUS_ADDR）"})
+		return
+	}
+
+	id := c.Param("id")
+	n, err := s.cases.Delete(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if n == 0 {
+		// 删不存在的案例不算错误，但也不该假装删掉了
+		c.JSON(http.StatusNotFound, gin.H{"error": "案例不存在或已被下架", "id": id})
+		return
+	}
+
+	log.Printf("案例 %s 已下架", id)
+	c.JSON(http.StatusOK, gin.H{"id": id, "deleted": n})
 }
 
 func (s *Server) stats(c *gin.Context) {

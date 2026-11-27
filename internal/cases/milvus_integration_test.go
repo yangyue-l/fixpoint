@@ -201,4 +201,110 @@ func TestMilvusAddRequiresID(t *testing.T) {
 	if err := m.Add(context.Background(), Case{Problem: "x"}); err == nil {
 		t.Fatal("缺少 ID 应该报错")
 	}
+	if _, err := m.Delete(context.Background(), ""); err == nil {
+		t.Fatal("下架时缺少 ID 也应该报错")
+	}
+}
+
+// TestMilvusDelete 覆盖下架：删掉之后不能再被召回，重复删要如实报 0。
+//
+// 这条不能只靠单测：Milvus 的删除是逻辑删除，deleteCount 会把「已删除的行」
+// 再匹配一次——真机上表现为「删两次都返回 1」。第一次实测就是这么被打脸的，
+// 所以现在先 query 确认存在再删。
+func TestMilvusDelete(t *testing.T) {
+	m := newTestMilvus(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	c := Case{
+		ID:        "itest-del-" + time.Now().Format("150405.000000"),
+		Repo:      "D:/tmp-codebug-fixture",
+		Problem:   "折扣临界值判断错误，满 200 没有减 30",
+		Summary:   "把 > 改成 >=",
+		Diff:      "-case total > 200:\n+case total >= 200:",
+		Steps:     6,
+		ElapsedMS: 21000,
+		CreatedAt: time.Now().Unix(),
+	}
+	if err := m.Add(ctx, c); err != nil {
+		t.Fatalf("写入案例失败: %v", err)
+	}
+
+	n, err := m.Delete(ctx, c.ID)
+	if err != nil {
+		t.Fatalf("下架失败: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("第一次下架应报删除 1 条，实际 %d", n)
+	}
+
+	// 已经删过的再删一次：必须报 0，否则接口会假装成功
+	n, err = m.Delete(ctx, c.ID)
+	if err != nil {
+		t.Fatalf("重复下架不该报错: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("重复下架应报 0，实际 %d（说明 deleteCount 被当成了存在性判断）", n)
+	}
+
+	// 下架之后不能再被召回——这才是「下架」真正的语义
+	got, err := m.Recall(ctx, c.Problem, 5)
+	if err != nil {
+		t.Fatalf("召回失败: %v", err)
+	}
+	for _, hit := range got {
+		if hit.ID == c.ID {
+			t.Fatalf("已下架的案例还在被召回: %s", hit.ID)
+		}
+	}
+}
+
+// TestMilvusDeleteBefore 覆盖保留期清理：早于截止时间的被删，晚于的留下。
+func TestMilvusDeleteBefore(t *testing.T) {
+	m := newTestMilvus(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	old := Case{
+		ID: "itest-old-" + time.Now().Format("150405.000000"), Repo: "D:/x",
+		Problem: "很久以前修过的边界问题", CreatedAt: time.Now().AddDate(0, 0, -120).Unix(),
+	}
+	fresh := Case{
+		ID: "itest-fresh-" + time.Now().Format("150405.000000"), Repo: "D:/x",
+		Problem: "刚修好的边界问题", CreatedAt: time.Now().Unix(),
+	}
+	for _, c := range []Case{old, fresh} {
+		if err := m.Add(ctx, c); err != nil {
+			t.Fatalf("写入案例 %s 失败: %v", c.ID, err)
+		}
+	}
+
+	n, err := m.DeleteBefore(ctx, time.Now().AddDate(0, 0, -90))
+	if err != nil {
+		t.Fatalf("清理失败: %v", err)
+	}
+	if n < 1 {
+		t.Fatalf("应该清掉至少 1 条过期案例，实际 %d", n)
+	}
+
+	// 新案例必须还在
+	got, err := m.Recall(ctx, fresh.Problem, 5)
+	if err != nil {
+		t.Fatalf("召回失败: %v", err)
+	}
+	var foundFresh, foundOld bool
+	for _, hit := range got {
+		if hit.ID == fresh.ID {
+			foundFresh = true
+		}
+		if hit.ID == old.ID {
+			foundOld = true
+		}
+	}
+	if !foundFresh {
+		t.Fatal("保留期内的案例被误删了")
+	}
+	if foundOld {
+		t.Fatal("过期案例没有被清理")
+	}
 }

@@ -60,6 +60,9 @@ type Config struct {
 	CaseTopK       int     // 每次召回几条
 	CaseMinScore   float64 // 相似度阈值；0 表示用 embedder 的推荐值
 	EmbeddingDim   int     // 哈希向量的维度（用真模型时不生效）
+	// CaseRetentionDays 是案例保留天数，0 表示永不清理。
+	// 案例只增不删会让集合无限长，而「三年前修的那个 bug」对今天的提示价值接近 0。
+	CaseRetentionDays int
 
 	// Embedder 选向量实现：hashing（字符 n-gram，兜底）或 ollama（本地模型）
 	Embedder string
@@ -105,6 +108,8 @@ func Load() Config {
 		CaseTopK:       envInt("CASE_TOP_K", 3),
 		CaseMinScore:   envFloat("CASE_MIN_SCORE", 0),
 		EmbeddingDim:   envInt("EMBEDDING_DIM", 512),
+		// 默认保留 90 天：够覆盖「最近在改的那些模块」，又不至于让集合无限长
+		CaseRetentionDays: envIntAllowZero("CASE_RETENTION_DAYS", 90),
 
 		Embedder:       env("EMBEDDER", "hashing"),
 		OllamaURL:      env("OLLAMA_URL", "http://127.0.0.1:11434"),

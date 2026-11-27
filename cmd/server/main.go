@@ -63,6 +63,7 @@ func main() {
 			Queue:    a.Queue,
 			Keys:     a.Keys,
 			Limiter:  a.Limiter,
+			Cases:    a.Cases,
 			CaseMode: a.Cases.Mode(),
 		}).Router(),
 		ReadHeaderTimeout: 10 * time.Second,

@@ -306,6 +306,72 @@ func parseHits(hits []map[string]any) []Case {
 	return out
 }
 
+// Delete 实现 Store：先确认存在，再删。
+//
+// 为什么要多查一次：Milvus 的 deleteCount 是「匹配到的行数」，而删除是逻辑删除
+// ——同一批行还会被再次匹配，删第二次照样返回 1。拿它当「是否存在」用，
+// 就会把「已经下架过」误报成「删除成功」，让人以为还有一条在污染召回。
+func (m *Milvus) Delete(ctx context.Context, id string) (int64, error) {
+	if strings.TrimSpace(id) == "" {
+		return 0, errors.New("缺少案例 ID")
+	}
+	// 用 %q 拼 filter：ID 来自 URL 路径，直接字符串拼接会被注入成任意表达式
+	filter := fmt.Sprintf("id in [%q]", id)
+
+	ok, err := m.exists(ctx, filter)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, nil
+	}
+
+	n, err := m.deleteByFilter(ctx, filter)
+	if err != nil {
+		return 0, err
+	}
+	if n <= 0 {
+		n = 1 // 计数不可靠，但刚才已经确认它存在，如实报 1
+	}
+	return n, nil
+}
+
+// exists 用 query 判断 filter 是否还能匹配到行。
+//
+// Strong 一致性是必需的：默认的 Bounded 可能让「刚删掉的那条」还查得到，
+// 于是第二次下架又会报成功。
+func (m *Milvus) exists(ctx context.Context, filter string) (bool, error) {
+	payload := map[string]any{
+		"collectionName":   m.coll,
+		"filter":           filter,
+		"outputFields":     []string{"id"},
+		"limit":            1,
+		"consistencyLevel": "Strong",
+	}
+	var rows []map[string]any
+	if err := m.post(ctx, "/v2/vectordb/entities/query", payload, &rows); err != nil {
+		return false, fmt.Errorf("查询案例失败: %w", err)
+	}
+	return len(rows) > 0, nil
+}
+
+// DeleteBefore 实现 Store：清理早于 cutoff 的案例。
+func (m *Milvus) DeleteBefore(ctx context.Context, cutoff time.Time) (int64, error) {
+	return m.deleteByFilter(ctx, fmt.Sprintf("created_at < %d", cutoff.Unix()))
+}
+
+// deleteByFilter 是删除的公共实现。
+func (m *Milvus) deleteByFilter(ctx context.Context, filter string) (int64, error) {
+	payload := map[string]any{"collectionName": m.coll, "filter": filter}
+	var data struct {
+		DeleteCount int64 `json:"deleteCount"`
+	}
+	if err := m.post(ctx, "/v2/vectordb/entities/delete", payload, &data); err != nil {
+		return 0, fmt.Errorf("删除案例失败: %w", err)
+	}
+	return data.DeleteCount, nil
+}
+
 // post 调用 Milvus REST 接口，把 data 解到 out。
 func (m *Milvus) post(ctx context.Context, path string, payload any, out any) error {
 	body, err := json.Marshal(payload)

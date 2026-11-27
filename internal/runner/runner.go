@@ -56,10 +56,64 @@ func New(d Deps) *Runner {
 	}
 }
 
+// casePruneInterval 是案例保留期的检查频率。
+// 清理是「迟早要做」的事，不是实时要求，没必要比 6 小时更勤。
+const casePruneInterval = 6 * time.Hour
+
 // Serve 消费队列直到 ctx 结束。
 func (r *Runner) Serve(ctx context.Context, q queue.Queue) error {
 	log.Printf("[%s] 开始消费任务队列（mode=%s）", r.d.Cfg.InstanceID, q.Mode())
+	go r.pruneCases(ctx) // 案例保留期，和消费循环同生命周期
 	return q.Consume(ctx, r.Handle)
+}
+
+// pruneCases 定期清理过期案例。
+//
+// 为什么是定期而不是只在启动时做一次：跑几个月的实例永远不重启，
+// 案例库就永远不清理——「只增不删」正是这一块最容易被诟病的地方。
+func (r *Runner) pruneCases(ctx context.Context) {
+	if !r.casePruneEnabled() {
+		return
+	}
+
+	r.pruneCasesOnce(ctx)
+	t := time.NewTicker(casePruneInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			r.pruneCasesOnce(ctx)
+		}
+	}
+}
+
+// casePruneEnabled 判断是否需要清理：没启用案例库、或保留期配成 0（永不清理）时不做。
+func (r *Runner) casePruneEnabled() bool {
+	return r.d.Cases != nil && r.d.Cfg.CasesEnabled() && r.d.Cfg.CaseRetentionDays > 0
+}
+
+// pruneCasesOnce 执行一次清理。
+func (r *Runner) pruneCasesOnce(ctx context.Context) {
+	if !r.casePruneEnabled() {
+		return
+	}
+	// 用不会被取消的 context：清理进行到一半赶上进程退出，也应该把这一批删完，
+	// 否则下次启动会从头再来一遍（虽然幂等，但白跑一次全表删除）
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+
+	cutoff := time.Now().AddDate(0, 0, -r.d.Cfg.CaseRetentionDays)
+	n, err := r.d.Cases.DeleteBefore(cctx, cutoff)
+	if err != nil {
+		log.Printf("[%s] 清理过期案例失败（下个周期再试）: %v", r.d.Cfg.InstanceID, err)
+		return
+	}
+	if n > 0 {
+		log.Printf("[%s] 已清理 %d 条过期案例（早于 %s，保留 %d 天）",
+			r.d.Cfg.InstanceID, n, cutoff.Format("2006-01-02"), r.d.Cfg.CaseRetentionDays)
+	}
 }
 
 // Handle 执行一条任务消息。

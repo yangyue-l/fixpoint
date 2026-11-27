@@ -13,6 +13,7 @@ package cases
 import (
 	"context"
 	"strings"
+	"time"
 )
 
 // 单字段截断上限。案例是「提示」，不是「备份」——
@@ -43,6 +44,13 @@ type Store interface {
 	Add(ctx context.Context, c Case) error
 	// Recall 召回与 problem 最相似的 topK 条案例，按相似度降序。
 	Recall(ctx context.Context, problem string, topK int) ([]Case, error)
+	// Delete 下架一条案例，返回实际删掉的条数。
+	//
+	// 案例是「下次给模型看的教材」，教错了比没有更糟：一条错误的案例会一直
+	// 影响后续所有相似任务，而人只能干看着。所以必须能撤。
+	Delete(ctx context.Context, id string) (int64, error)
+	// DeleteBefore 清理早于 cutoff 的案例，返回实际删掉的条数。
+	DeleteBefore(ctx context.Context, cutoff time.Time) (int64, error)
 	// Mode 返回实现名，用于启动日志与 /healthz。
 	Mode() string
 	// Close 释放底层资源。
@@ -77,6 +85,12 @@ func (Noop) Add(context.Context, Case) error { return nil }
 
 // Recall 实现 Store。
 func (Noop) Recall(context.Context, string, int) ([]Case, error) { return nil, nil }
+
+// Delete 实现 Store。
+func (Noop) Delete(context.Context, string) (int64, error) { return 0, nil }
+
+// DeleteBefore 实现 Store。
+func (Noop) DeleteBefore(context.Context, time.Time) (int64, error) { return 0, nil }
 
 // Mode 实现 Store。
 func (Noop) Mode() string { return "off" }
