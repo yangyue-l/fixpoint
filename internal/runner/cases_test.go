@@ -9,7 +9,6 @@ import (
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/store"
 )
 
 // fakeCases 是可编程的案例库桩。
@@ -32,16 +31,14 @@ func (f *fakeCases) Recall(context.Context, string, int) ([]cases.Case, error) {
 func (f *fakeCases) Mode() string { return "fake" }
 func (f *fakeCases) Close() error { return nil }
 
-func newCaseRunner(t *testing.T, fc *fakeCases) *Runner {
+func newCaseFixer(t *testing.T, fc *fakeCases) *Fixer {
 	t.Helper()
-	return New(Deps{
-		Cases: fc,
-		Cfg: config.Config{
-			InstanceID:   "test",
-			MilvusAddr:   "127.0.0.1:19530", // 只要非空就算「启用」
-			CaseTopK:     3,
-			CaseMinScore: 0.25,
-		},
+	// 只测召回与入库，不碰引擎和锁，所以这两个依赖留空
+	return NewFixer(nil, nil, fc, config.Config{
+		InstanceID:   "test",
+		MilvusAddr:   "127.0.0.1:19530", // 只要非空就算「启用」
+		CaseTopK:     3,
+		CaseMinScore: 0.25,
 	})
 }
 
@@ -52,7 +49,7 @@ func TestRecallHintsFiltersByScore(t *testing.T) {
 		{ID: "good", Problem: "折扣边界错误", Summary: "改 >=", Diff: "-a\n+b", Score: 0.62},
 		{ID: "noise", Problem: "空指针 panic", Summary: "加 nil 判断", Score: 0.11},
 	}}
-	r := newCaseRunner(t, fc)
+	r := newCaseFixer(t, fc)
 
 	hints := r.recallHints(context.Background(), "折扣临界值判断错")
 	if len(hints) != 1 {
@@ -66,7 +63,7 @@ func TestRecallHintsFiltersByScore(t *testing.T) {
 // TestRecallHintsErrorIsIgnored 确认案例库故障不影响修复。
 func TestRecallHintsErrorIsIgnored(t *testing.T) {
 	fc := &fakeCases{recallErr: errors.New("milvus down")}
-	r := newCaseRunner(t, fc)
+	r := newCaseFixer(t, fc)
 
 	if hints := r.recallHints(context.Background(), "任意问题"); hints != nil {
 		t.Fatalf("召回失败应返回 nil，实际 %+v", hints)
@@ -76,7 +73,7 @@ func TestRecallHintsErrorIsIgnored(t *testing.T) {
 // TestRecallHintsDisabled 确认未配置 Milvus 时压根不去调。
 func TestRecallHintsDisabled(t *testing.T) {
 	fc := &fakeCases{recall: []cases.Case{{ID: "x", Score: 0.9}}}
-	r := New(Deps{Cases: fc, Cfg: config.Config{InstanceID: "test"}}) // MilvusAddr 为空
+	r := NewFixer(nil, nil, fc, config.Config{InstanceID: "test"}) // MilvusAddr 为空
 
 	if hints := r.recallHints(context.Background(), "任意"); hints != nil {
 		t.Fatalf("未启用时不该召回，实际 %+v", hints)
@@ -87,8 +84,8 @@ func TestRecallHintsDisabled(t *testing.T) {
 // 失败案例的「结论」本身就是错的，拿去提示模型只会带偏。
 func TestSaveCaseOnlyOnSuccess(t *testing.T) {
 	fc := &fakeCases{}
-	r := newCaseRunner(t, fc)
-	task := &store.Task{ID: "t1", RepoPath: "D:/x", Problem: "折扣边界"}
+	r := newCaseFixer(t, fc)
+	task := Request{CaseID: "t1", Repo: "D:/x", Problem: "折扣边界"}
 
 	// 失败的不存
 	r.saveCase(context.Background(), task, &agent.Report{OK: false, Summary: "没修好"})
@@ -119,8 +116,8 @@ func TestSaveCaseOnlyOnSuccess(t *testing.T) {
 // TestSaveCaseErrorIsIgnored 确认写案例库失败不影响任务结果。
 func TestSaveCaseErrorIsIgnored(t *testing.T) {
 	fc := &fakeCases{addErr: errors.New("milvus down")}
-	r := newCaseRunner(t, fc)
+	r := newCaseFixer(t, fc)
 
 	// 不 panic、不返回错误就是通过——任务已经成功了，不该因为写案例库失败而改判
-	r.saveCase(context.Background(), &store.Task{ID: "t2"}, &agent.Report{OK: true})
+	r.saveCase(context.Background(), Request{CaseID: "t2"}, &agent.Report{OK: true})
 }

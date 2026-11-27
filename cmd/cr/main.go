@@ -1,7 +1,8 @@
 // Command cr 是 codebug 的命令行客户端。
 //
-// 它和 MCP Server 共用同一个 agent 内核，区别只是入口形态：
-// MCP 给 AI 编辑器用，CLI 给人用，也方便脚本化与压测。
+// 它和 HTTP 服务、MCP Server 共用同一个执行内核（runner.Fixer）：
+// 同样的仓库锁、同样的历史案例召回、同样的验证判定。
+// 区别只在入口形态——MCP 给 AI 编辑器用，CLI 给人用，也方便脚本化与压测。
 package main
 
 import (
@@ -13,7 +14,9 @@ import (
 	"strings"
 
 	"github.com/liu/codebug/internal/agent"
+	"github.com/liu/codebug/internal/app"
 	"github.com/liu/codebug/internal/config"
+	"github.com/liu/codebug/internal/runner"
 )
 
 func main() {
@@ -28,16 +31,18 @@ func main() {
 		fmt.Fprintln(os.Stderr, "错误：未设置 OPENAI_API_KEY")
 		os.Exit(2)
 	}
-	engine := agent.New(cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
+	k := app.BuildKernel(ctx, cfg)
+	defer k.Close()
+
 	switch os.Args[1] {
 	case "fix":
-		os.Exit(runFix(ctx, engine, os.Args[2:]))
+		os.Exit(runFix(ctx, k.Fixer, os.Args[2:]))
 	case "verify":
-		os.Exit(runVerify(ctx, engine, os.Args[2:]))
+		os.Exit(runVerify(ctx, k.Fixer, os.Args[2:]))
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -47,7 +52,7 @@ func main() {
 	}
 }
 
-func runFix(ctx context.Context, engine *agent.Engine, args []string) int {
+func runFix(ctx context.Context, fixer *runner.Fixer, args []string) int {
 	fs := flag.NewFlagSet("fix", flag.ExitOnError)
 	repo := fs.String("repo", ".", "待修复仓库路径")
 	problem := fs.String("problem", "", "问题描述：报错日志 / 失败测试名 / issue 正文")
@@ -60,11 +65,16 @@ func runFix(ctx context.Context, engine *agent.Engine, args []string) int {
 		return 2
 	}
 
-	fmt.Printf("正在修复 %s\n模型: %s\n\n", *repo, engine.Model())
+	fmt.Printf("正在修复 %s\n模型: %s\n\n", *repo, fixer.Model())
 
-	rep, err := engine.Fix(ctx, *repo, *problem, agent.Options{
+	rep, err := fixer.Fix(ctx, runner.Request{
+		Repo:          *repo,
+		Problem:       *problem,
 		MaxIterations: *maxIter,
 		AllowTestEdit: *allowTestEdit,
+		CaseID:        runner.NewCaseID("cli"),
+		// 进度写 stderr：stdout 留给结论和 diff，方便 `cr fix ... > patch.diff` 这类用法
+		OnEvent: progress,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "执行失败: %v\n", err)
@@ -103,12 +113,12 @@ func runFix(ctx context.Context, engine *agent.Engine, args []string) int {
 	return 1
 }
 
-func runVerify(ctx context.Context, engine *agent.Engine, args []string) int {
+func runVerify(ctx context.Context, fixer *runner.Fixer, args []string) int {
 	fs := flag.NewFlagSet("verify", flag.ExitOnError)
 	repo := fs.String("repo", ".", "待验证仓库路径")
 	_ = fs.Parse(args)
 
-	res, err := engine.VerifyRepo(ctx, *repo)
+	res, err := fixer.VerifyRepo(ctx, *repo)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "验证失败: %v\n", err)
 		return 1
@@ -119,6 +129,28 @@ func runVerify(ctx context.Context, engine *agent.Engine, args []string) int {
 	}
 	fmt.Printf("未通过：卡在 %s（%s）\n%s\n", res.Stage, res.Elapsed.Round(100e6), res.Output)
 	return 1
+}
+
+// progress 把执行过程打到 stderr。
+//
+// 只打「调了什么工具」和「召回到什么」：模型的原话（think）动辄上千字，
+// 全打到终端只会把真正有用的结论冲走。
+func progress(ev agent.Event) {
+	switch ev.Kind {
+	case "hint":
+		fmt.Fprintf(os.Stderr, "  · %s\n", ev.Content)
+	case "tool_call":
+		fmt.Fprintf(os.Stderr, "  · %-10s %s\n", ev.Tool, oneLine(ev.Content, 90))
+	}
+}
+
+// oneLine 把多行参数压成一行，避免一条工具调用刷屏十几行。
+func oneLine(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "…"
 }
 
 func usage() {
@@ -133,8 +165,11 @@ func usage() {
   OPENAI_BASE_URL   OpenAI 兼容端点，默认 https://api.deepseek.com/v1
   OPENAI_MODEL      模型名，默认 deepseek-chat
   AGENT_MAX_ITERATIONS  ReAct 轮数上限，默认 40
+  REDIS_ADDR        配置后与 HTTP 服务、MCP 共用仓库锁（不配则仅进程内互斥）
+  MILVUS_ADDR       配置后读写历史案例库，与 HTTP 任务共享召回
 
 说明:
   所有改动都在临时 git worktree 中进行，原仓库不会被触碰。
+  修复成功会自动存进案例库，下次 HTTP 任务能召回它。
 `)
 }

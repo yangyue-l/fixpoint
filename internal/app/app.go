@@ -58,7 +58,8 @@ func Build(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, err
 	}
 	a.rdb = rdb
-	a.Bus, a.Locker = buildCoordination(cfg, rdb)
+	a.Bus = buildBus(cfg, rdb)
+	a.Locker = buildLocker(cfg, rdb)
 	a.Limiter = buildLimiter(cfg, rdb)
 
 	keys, err := buildKeys(cfg)
@@ -77,6 +78,48 @@ func Build(ctx context.Context, cfg config.Config) (*App, error) {
 
 	a.Cases = buildCases(ctx, cfg, &a.Cfg)
 	return a, nil
+}
+
+// Kernel 是「跑一次修复」所需的最小依赖集：模型引擎 + 仓库锁 + 案例库。
+//
+// 它和 App 的关系是子集，不是替代：HTTP 那套还要存储、队列、鉴权、限流，
+// 而 MCP 与 CLI 根本不需要这些。拆开是为了让 `cr fix` 不必先起 MySQL 和
+// RabbitMQ——命令行改一行代码却要求先连两个中间件，没人会用。
+type Kernel struct {
+	Cfg   config.Config
+	Cases cases.Store
+	Fixer *runner.Fixer
+
+	rdb *redis.Client
+}
+
+// BuildKernel 装配 MCP / CLI 用的执行内核。
+//
+// 与 Build 的差别在失败策略：Redis 连不上这里只降级不退出。
+// CLI 是短命进程，「进程内锁」本来就没意义，但至少能跑完这次修复；
+// 而 HTTP 那条路（Build）连不上 Redis 必须退出——那边是要多实例的。
+func BuildKernel(ctx context.Context, cfg config.Config) *Kernel {
+	k := &Kernel{Cfg: cfg}
+
+	rdb, err := dialRedis(ctx, cfg)
+	if err != nil {
+		log.Printf("连接 Redis 失败，仓库锁退化为进程内实现（本次不与其它进程互斥）: %v", err)
+	}
+	k.rdb = rdb
+
+	k.Cases = buildCases(ctx, cfg, &k.Cfg)
+	k.Fixer = runner.NewFixer(agent.New(k.Cfg), buildLocker(k.Cfg, rdb), k.Cases, k.Cfg)
+	return k
+}
+
+// Close 释放内核持有的连接。
+func (k *Kernel) Close() {
+	if k.Cases != nil {
+		_ = k.Cases.Close()
+	}
+	if k.rdb != nil {
+		_ = k.rdb.Close()
+	}
 }
 
 // Runner 用当前依赖构造执行器。
@@ -144,16 +187,24 @@ func dialRedis(ctx context.Context, cfg config.Config) (*redis.Client, error) {
 	return rdb, nil
 }
 
-// buildCoordination 按是否连上 Redis 组装事件总线与锁。
-func buildCoordination(cfg config.Config, rdb *redis.Client) (broker.Bus, lock.Locker) {
+// buildBus 按是否连上 Redis 组装事件总线。
+func buildBus(cfg config.Config, rdb *redis.Client) broker.Bus {
 	if rdb == nil {
-		log.Println("未配置 REDIS_ADDR：事件总线与仓库锁退化为进程内实现（仅单实例可用）")
-		return broker.NewLocal(), lock.NewLocal()
+		log.Println("未配置 REDIS_ADDR：事件总线退化为进程内实现（仅单实例可用）")
+		return broker.NewLocal()
 	}
-	log.Printf("已连接 Redis %s（前缀 %s）：事件总线走 Pub/Sub，仓库锁走 SET NX PX",
-		cfg.RedisAddr, cfg.RedisPrefix)
-	return broker.NewRedis(rdb, broker.RedisOptions{Prefix: cfg.RedisPrefix}),
-		lock.NewRedis(rdb, cfg.RedisPrefix)
+	log.Printf("已连接 Redis %s（前缀 %s）：事件总线走 Pub/Sub", cfg.RedisAddr, cfg.RedisPrefix)
+	return broker.NewRedis(rdb, broker.RedisOptions{Prefix: cfg.RedisPrefix})
+}
+
+// buildLocker 按是否连上 Redis 组装仓库锁。
+func buildLocker(cfg config.Config, rdb *redis.Client) lock.Locker {
+	if rdb == nil {
+		log.Println("未配置 REDIS_ADDR：仓库锁退化为进程内实现（仅单进程内互斥）")
+		return lock.NewLocal()
+	}
+	log.Printf("仓库锁走 Redis SET NX PX（TTL %s，排队上限 %s）", cfg.RepoLockTTL, cfg.RepoLockWait)
+	return lock.NewRedis(rdb, cfg.RedisPrefix)
 }
 
 // buildQueue 按是否配置 RABBITMQ_URL 组装任务队列。

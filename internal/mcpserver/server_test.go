@@ -9,13 +9,15 @@ import (
 
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/config"
+	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/runner"
 )
 
 // TestToolsRegistered 用内存传输跑一遍真实握手 + 工具枚举。
 // 只验证协议层，不触碰模型，所以不需要 API Key 也能跑。
 func TestToolsRegistered(t *testing.T) {
 	ctx := context.Background()
-	server := New(agent.New(config.Config{}))
+	server := New(runner.NewFixer(agent.New(config.Config{}), lock.NewLocal(), nil, config.Config{}))
 
 	clientT, serverT := mcp.NewInMemoryTransports()
 	go func() { _ = server.Run(ctx, serverT) }()

@@ -13,7 +13,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/liu/codebug/internal/agent"
+	"github.com/liu/codebug/internal/app"
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/mcpserver"
 )
@@ -31,7 +31,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	server := mcpserver.New(agent.New(cfg))
+	// 和 HTTP 服务、CLI 共用执行内核：仓库锁 + 历史案例召回都在里面。
+	// 编辑器里点一次修复，和后台 worker 抢的是同一把锁。
+	k := app.BuildKernel(ctx, cfg)
+	defer k.Close()
+
+	server := mcpserver.New(k.Fixer)
 	log.Printf("[codebug] MCP server 就绪 | model=%s | base=%s", cfg.Model, cfg.BaseURL)
 
 	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil {

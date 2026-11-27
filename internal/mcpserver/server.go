@@ -15,6 +15,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/liu/codebug/internal/agent"
+	"github.com/liu/codebug/internal/runner"
+	"github.com/liu/codebug/internal/verify"
 )
 
 const (
@@ -22,6 +24,15 @@ const (
 	serverVersion = "v0.1.0"
 	maxDiffOutput = 20000
 )
+
+// Fixer 是 MCP 需要的执行能力。
+//
+// 故意收窄成接口而不是直接吃 *runner.Fixer：MCP 只该知道「能修、能验」，
+// 不该知道锁和案例库长什么样。测试里也能塞个假实现，不必连真中间件。
+type Fixer interface {
+	Fix(ctx context.Context, req runner.Request) (*agent.Report, error)
+	VerifyRepo(ctx context.Context, repo string) (verify.Result, error)
+}
 
 // FixInput 是 fix_bug 的入参，jsonschema tag 会直接生成客户端的工具描述。
 type FixInput struct {
@@ -55,7 +66,7 @@ type VerifyOutput struct {
 }
 
 // New 构造注册好全部工具的 MCP Server。
-func New(engine *agent.Engine) *mcp.Server {
+func New(f Fixer) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: serverVersion}, nil)
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -64,7 +75,7 @@ func New(engine *agent.Engine) *mcp.Server {
 			"agent 会读代码、改代码、跑 go build/test 验证，最终返回补丁与验证结论。" +
 			"原仓库不会被修改，所有改动都在临时 worktree 中完成。耗时可能从几十秒到数分钟。",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in FixInput) (*mcp.CallToolResult, FixOutput, error) {
-		return handleFixBug(ctx, engine, in)
+		return handleFixBug(ctx, f, in)
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -72,21 +83,26 @@ func New(engine *agent.Engine) *mcp.Server {
 		Description: "只对 Go 仓库执行验证：go build ./... → go vet ./... → go test ./...，" +
 			"返回第一个失败阶段的精简错误摘要。不修改任何文件。",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in VerifyInput) (*mcp.CallToolResult, VerifyOutput, error) {
-		return handleVerify(ctx, engine, in)
+		return handleVerify(ctx, f, in)
 	})
 
 	return s
 }
 
-func handleFixBug(ctx context.Context, engine *agent.Engine, in FixInput) (*mcp.CallToolResult, FixOutput, error) {
+func handleFixBug(ctx context.Context, f Fixer, in FixInput) (*mcp.CallToolResult, FixOutput, error) {
 	if strings.TrimSpace(in.Repo) == "" || strings.TrimSpace(in.Problem) == "" {
 		// 参数缺失属于调用方错误，走 error 通道让客户端看到明确提示
 		return nil, FixOutput{}, fmt.Errorf("repo 与 problem 均为必填")
 	}
 
-	rep, err := engine.Fix(ctx, in.Repo, in.Problem, agent.Options{
+	// 走和 HTTP / CLI 同一条执行路径：仓库锁 + 历史案例召回都在里面。
+	// 少了这层，编辑器里的 MCP 调用会和后台 worker 同时改一个仓库。
+	rep, err := f.Fix(ctx, runner.Request{
+		Repo:          in.Repo,
+		Problem:       in.Problem,
 		MaxIterations: in.MaxIterations,
 		AllowTestEdit: in.AllowTestEdit,
+		CaseID:        runner.NewCaseID("mcp"),
 	})
 	if err != nil {
 		return nil, FixOutput{}, err
@@ -104,11 +120,11 @@ func handleFixBug(ctx context.Context, engine *agent.Engine, in FixInput) (*mcp.
 	}, nil
 }
 
-func handleVerify(ctx context.Context, engine *agent.Engine, in VerifyInput) (*mcp.CallToolResult, VerifyOutput, error) {
+func handleVerify(ctx context.Context, f Fixer, in VerifyInput) (*mcp.CallToolResult, VerifyOutput, error) {
 	if strings.TrimSpace(in.Repo) == "" {
 		return nil, VerifyOutput{}, fmt.Errorf("repo 为必填")
 	}
-	res, err := engine.VerifyRepo(ctx, in.Repo)
+	res, err := f.VerifyRepo(ctx, in.Repo)
 	if err != nil {
 		return nil, VerifyOutput{}, err
 	}
