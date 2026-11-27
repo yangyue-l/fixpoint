@@ -23,16 +23,15 @@ import (
 
 	"github.com/liu/codebug/internal/app"
 	"github.com/liu/codebug/internal/config"
+	"github.com/liu/codebug/internal/logging"
 	"github.com/liu/codebug/internal/metrics"
 )
 
 func main() {
-	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
-	log.SetPrefix("[codebug-worker] ")
-
 	config.LoadDotEnv(".env")
 	cfg := config.Load()
 	cfg.Worker = true // worker 二进制的唯一职责就是消费
+	logging.Setup(cfg.LogLevel, cfg.LogFormat)
 
 	if err := cfg.Validate(); err != nil {
 		log.Fatal("未设置 OPENAI_API_KEY，无法调用模型")

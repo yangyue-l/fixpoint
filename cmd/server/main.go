@@ -19,14 +19,14 @@ import (
 	"github.com/liu/codebug/internal/api"
 	"github.com/liu/codebug/internal/app"
 	"github.com/liu/codebug/internal/config"
+	"github.com/liu/codebug/internal/logging"
 )
 
 func main() {
-	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
-	log.SetPrefix("[codebug] ")
-
 	config.LoadDotEnv(".env")
 	cfg := config.Load()
+	// 日志在读完配置后再装配：级别与格式来自配置
+	logging.Setup(cfg.LogLevel, cfg.LogFormat)
 	if err := cfg.Validate(); err != nil {
 		log.Fatal("未设置 OPENAI_API_KEY，无法调用模型")
 	}

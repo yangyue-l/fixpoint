@@ -73,6 +73,11 @@ type Config struct {
 	// 本地 Ollama 的地址与模型名，Embedder=ollama 时必填
 	OllamaURL      string
 	EmbeddingModel string
+
+	// —— 十期：日志与追踪 ——
+
+	LogLevel  string // debug / info / warn / error
+	LogFormat string // json（给采集端）或 text（本地人看）
 }
 
 // Load 从环境变量读取配置，缺省值面向 DeepSeek（OpenAI 兼容协议）。
@@ -121,6 +126,11 @@ func Load() Config {
 		Embedder:       env("EMBEDDER", "hashing"),
 		OllamaURL:      env("OLLAMA_URL", "http://127.0.0.1:11434"),
 		EmbeddingModel: env("EMBEDDING_MODEL", "bge-m3"),
+
+		// 默认 JSON：这个项目天生是多实例的，日志最终要被采集端按字段过滤，
+		// 本地调试想要人读的格式就设 LOG_FORMAT=text
+		LogLevel:  env("LOG_LEVEL", "info"),
+		LogFormat: env("LOG_FORMAT", "json"),
 	}
 }
 

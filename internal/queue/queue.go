@@ -31,6 +31,12 @@ type Job struct {
 	Problem       string `json:"problem"`
 	MaxIterations int    `json:"max_iterations,omitempty"`
 	AllowTestEdit bool   `json:"allow_test_edit,omitempty"`
+	// TraceParent 是提交这个任务那次 HTTP 请求的 W3C traceparent。
+	//
+	// 带着它走队列，worker 才能把自己这段执行接到同一条链路上——
+	// 否则「这次慢是慢在 API 还是慢在 worker」只能靠时间戳猜。
+	// 老消息没有这个字段，解析失败就当新开一条链路。
+	TraceParent string `json:"traceparent,omitempty"`
 }
 
 // Handler 处理一条消息。

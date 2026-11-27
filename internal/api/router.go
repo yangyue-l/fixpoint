@@ -26,6 +26,7 @@ import (
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/ratelimit"
 	"github.com/liu/codebug/internal/store"
+	"github.com/liu/codebug/internal/trace"
 )
 
 // newID 生成任务 ID。
@@ -118,8 +119,9 @@ func New(cfg config.Config, d Deps) *Server {
 // Router 注册全部路由。
 func (s *Server) Router() *gin.Engine {
 	r := gin.New()
-	// 顺序：先兜 panic，再发请求 ID，最后记录（这样 panic 后的 500 也有 ID 和日志）
-	r.Use(gin.Recovery(), s.requestIDMiddleware(), s.accessLogMiddleware())
+	// 顺序：先兜 panic → 发请求 ID → 接上追踪链路 → 记录访问日志。
+	// 记录放最后是因为它要读到前面两步塞进 context 的标识。
+	r.Use(gin.Recovery(), s.requestIDMiddleware(), s.traceMiddleware(), s.accessLogMiddleware())
 
 	// /healthz 直接暴露运行模式：多实例联调时一眼看出哪个实例连了中间件、
 	// 哪个还在跑进程内实现（后者说明配置漏了，跨实例必然出问题）。
@@ -242,7 +244,18 @@ func (s *Server) createTask(c *gin.Context) {
 		Problem:       req.Problem,
 		MaxIterations: req.MaxIterations,
 		AllowTestEdit: req.AllowTestEdit,
+		// 把当前请求的链路带给 worker：否则「这次慢是慢在 API 还是 worker」
+		// 只能靠时间戳猜。队列消息里带的是标准 traceparent，跨语言也能接。
+		TraceParent: traceParentFrom(c),
 	})
+}
+
+// traceParentFrom 取出当前请求的 traceparent，供下游（队列 / worker）继续传播。
+func traceParentFrom(c *gin.Context) string {
+	if ids, ok := trace.FromContext(c.Request.Context()); ok {
+		return trace.Format(ids)
+	}
+	return ""
 }
 
 // submit 是「提交类接口」的公共骨架：落库 → 投递 → 202。

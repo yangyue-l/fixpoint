@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"log/slog"
 	"sync/atomic"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/liu/codebug/internal/metrics"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/store"
+	"github.com/liu/codebug/internal/trace"
 )
 
 // taskTimeout 是单次任务的硬上限。agent 会自己控制轮数，
@@ -170,6 +172,12 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 	runCtx, cancel := context.WithTimeout(ctx, taskTimeout)
 	defer cancel()
 
+	// 接上提交任务那次请求的链路（老消息没有 traceparent 就新开一条），
+	// 再为这次执行开一个 span：跨实例排查靠的就是 trace_id 一致。
+	runCtx, _ = trace.Continue(runCtx, job.TraceParent)
+	runCtx, span := trace.Start(runCtx, "task."+task.KindOrFix())
+	defer func() { span.End("task_id", task.ID, "status", string(task.Status)) }()
+
 	defer func() {
 		if rec := recover(); rec != nil {
 			r.fail(runCtx, task.ID, fmt.Sprintf("执行 panic: %v", rec))
@@ -266,9 +274,14 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 	}
 	_ = r.d.Store.UpdateTask(wctx, task)
 
-	log.Printf("[%s] 任务 %s 完成: status=%s stage=%s steps=%d 耗时=%s",
-		r.d.Cfg.InstanceID, task.ID, task.Status, task.Stage, task.Steps,
-		time.Since(start).Round(time.Millisecond))
+	slog.InfoContext(runCtx, "task.done",
+		slog.String("instance", r.d.Cfg.InstanceID),
+		slog.String("task_id", task.ID),
+		slog.String("status", string(task.Status)),
+		slog.String("stage", task.Stage),
+		slog.Int("steps", task.Steps),
+		slog.Int64("duration_ms", time.Since(start).Milliseconds()),
+	)
 	r.mx.tasks.Inc("status", string(task.Status))
 
 	// 收尾事件也走推流，客户端据此关闭连接
@@ -289,7 +302,11 @@ func (r *Runner) fail(ctx context.Context, taskID, msg string) {
 	_ = r.d.Store.UpdateTask(wctx, task)
 	_ = r.d.Bus.Publish(wctx, taskID, agent.Event{Kind: "error", Content: msg})
 	r.mx.tasks.Inc("status", string(store.StatusFailed))
-	log.Printf("[%s] 任务 %s 失败: %s", r.d.Cfg.InstanceID, taskID, msg)
+	slog.ErrorContext(wctx, "task.failed",
+		slog.String("instance", r.d.Cfg.InstanceID),
+		slog.String("task_id", taskID),
+		slog.String("reason", msg),
+	)
 }
 
 // verifyTask 只跑验证：不建 worktree、不改任何文件，所以不抢仓库锁。
@@ -317,7 +334,10 @@ func (r *Runner) markCanceled(ctx context.Context, task *store.Task) {
 	task.Error = "调用方取消"
 	_ = r.d.Store.UpdateTask(wctx, task)
 	r.mx.tasks.Inc("status", string(store.StatusCanceled))
-	log.Printf("[%s] 任务 %s 已按调用方要求中止", r.d.Cfg.InstanceID, task.ID)
+	slog.WarnContext(wctx, "task.canceled",
+		slog.String("instance", r.d.Cfg.InstanceID),
+		slog.String("task_id", task.ID),
+	)
 }
 
 // writeCtx 返回一个不会被任务取消影响、但仍有超时的 context。
