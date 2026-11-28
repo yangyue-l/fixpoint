@@ -13,6 +13,8 @@
 | `cmd/worker` | 纯执行入口（+ 可选只读指标端口） | 不要接业务请求 |
 | `cmd/cr` | 命令行：`cr fix` / `cr verify` | 不要绕过 `runner.Fixer` 直接调引擎 |
 | `cmd/mcp` | MCP Server（stdio） | 日志必须走 stderr，stdout 被协议独占 |
+| `cmd/eval` | 评估：批量跑已知 bug 用例，出成功率 | 不要传 `CaseID`——写进案例库会让下一次评估被自己的答案污染 |
+| `eval/cases` | 用例：一个目录一个独立模块 + `problem.txt` | 不要在用例目录里留 `.git`（评估会复制到临时目录再 init） |
 | `internal/api` | 路由、中间件、SSE、任务投递 | **不要出现任何执行代码** |
 | `internal/runner` | 执行层：消费队列、加锁、跑引擎、写结果 | 不要处理 HTTP |
 | `internal/agent` | eino ADK 组装、prompt、Fix 闭环 | 不要直接操作队列/存储 |
@@ -125,6 +127,29 @@ go test ./... -count=1
   `codebug_test` 并重放迁移脚本。
 - **断言行为，不断言日志文本**。日志格式会变，行为不该变。
 
+### 评估（真调模型）
+
+单元测试回答「代码有没有写错」，评估回答「它到底能不能修 bug」，两者不能互相替代。
+
+```bash
+go run ./cmd/eval                       # 全部用例
+go run ./cmd/eval -only 04              # 只跑名字含 04 的
+go run ./cmd/eval -repeat 3             # 同一用例跑三次，看稳不稳定
+go run ./cmd/eval -json eval/last.json  # 留明细，便于和上一次的数字对比
+```
+
+加一个用例：在 `eval/cases/` 下新建目录，放四样东西。
+
+| 文件 | 作用 |
+|---|---|
+| `go.mod` | 独立模块，否则会被父模块的 `go build ./...` 扫进去 |
+| 业务代码 | 带着 bug 的代码 |
+| `*_test.go` | 能暴露这个 bug 的测试。**没有测试的用例等于没验证** |
+| `problem.txt` | 给 agent 的问题描述，写成用户原话 + 报错输出 |
+
+评估**不写案例库**（不传 `CaseID`）。第二次跑如果召回到第一次的答案，
+测出来的就不是模型能力，是缓存——这种数字没有任何意义。
+
 ---
 
 ## 六、提交约定
@@ -142,6 +167,7 @@ go test ./... -count=1
 
 | 现象 | 原因与处理 |
 |---|---|
+| 容器 healthy、密码也对，却报 `Access denied` 或 `NOAUTH Authentication required` | WSL 的 `wslrelay` 占了 `127.0.0.1:3306 / 6379`。Windows 上更具体的绑定优先，所以 `127.0.0.1:端口` 打到的其实是 WSL 里那个实例。compose 已把 MySQL/Redis 分别映射到 **13306 / 16379**，`.env` 与 `config.yaml` 要跟着改 |
 | `missing go.sum entry` / `cannot find module providing package` | 模块缓存解压出了空目录。删掉 `D:/Cache/go-mod/<module>@<ver>` 再 `go mod download <module>` |
 | `go mod tidy` 报错（segmentio 测试依赖） | 用 `go mod tidy` 前先备份 `go.mod`/`go.sum`；实在不行就逐个 `go get <pkg>` |
 | `go install golangci-lint@...` 失败 | 这个环境的模块解析会把传递依赖拉到不兼容版本。CI 里用的是预编译二进制，不受影响 |

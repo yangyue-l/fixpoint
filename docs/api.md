@@ -22,7 +22,7 @@
 | `POST` | `/api/v1/tasks/:id/cancel` | 取消任务 |
 | `POST` | `/api/v1/verify` | 只跑 build/vet/test，同样投递队列 |
 | `DELETE` | `/api/v1/cases/:id` | 下架一条历史案例 |
-| `GET` | `/api/v1/stats` | 成功率 / 平均轮数 / 平均耗时 / 在跑数 |
+| `GET` | `/api/v1/stats` | 成功率 / 平均轮数 / 平均耗时 / 平均 token / 总成本 / 在跑数 |
 | `GET` | `/healthz` | 健康检查 + 运行模式（免鉴权） |
 | `GET` | `/metrics` | Prometheus 指标（免鉴权） |
 
@@ -124,6 +124,13 @@ GET /api/v1/tasks/:id
   "diff": "-case total > 200:\n+case total >= 200:",
   "error": "",
   "caller": "demo",
+  "tests_run": 7,
+  "changed_files": 1,
+  "changed_lines": 2,
+  "prompt_tokens": 11400,
+  "completion_tokens": 1500,
+  "total_tokens": 12900,
+  "cost_micros": 34800,
   "created_at": "2026-11-27T14:13:38.963+08:00",
   "updated_at": "2026-11-27T14:14:00.374+08:00"
 }
@@ -137,8 +144,24 @@ pending ──► running ──► succeeded
                 └──────► canceled
 ```
 
-`stage` 说明卡在哪个验证阶段：`build` / `vet` / `test` / `done`。
+`stage` 说明这次卡在哪一步：
+
+| 值 | 含义 |
+|---|---|
+| `build` / `vet` / `test` | 真正没通过，`error` 里是压缩后的报错 |
+| `done` | 全部通过 |
+| `notests` | 测试全过，但仓库一条用例都没有；开了 `require_tests` 时判未通过 |
+| `scope` | 测试全过，但补丁超过文件数/行数上限，视为定位不准 |
+| `budget` | token 预算用尽，任务没跑完 |
+
 `ok` 来自 `go build → vet → test` 的真实结果，**不是**模型的自我汇报。
+`tests_run` 是实际跑过的测试函数数——它是「这次通过有多硬」的唯一证据：`0` 表示
+仓库没有测试，即便 `ok=true` 也只是编译级通过。按**测试函数**统计，
+表驱动的多个 case 只算一条（`t.Run` 子测试不重复计数）。
+`changed_files` 不含二进制产物（`go build` 留下的可执行文件属于验证副产品，
+既不会进 diff，也不该算作业务改动）。
+`cost_micros` 以**微元**计（1 元 = 1000000），整数是为了能直接 `SUM` / `AVG`；
+没配单价时为 `0`，表示只记量不计价。
 
 ---
 
@@ -208,11 +231,16 @@ GET /api/v1/stats
   "success_rate": 0.9166666666666666,
   "avg_steps": 6.1,
   "avg_elapsed_ms": 21546,
+  "avg_tokens": 12900,
+  "total_cost_micros": 417600,
   "inflight": 1
 }
 ```
 
 `total` 只统计**已结束**的任务；`inflight` 是 `pending + running`，两者口径不同。
+
+`avg_tokens` / `total_cost_micros` 是这次新增的成本口径：只看成功率会被
+「便宜但经常失败」的配置骗过去，两个数字必须一起看。
 
 ---
 

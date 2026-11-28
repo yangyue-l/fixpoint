@@ -30,7 +30,10 @@
 | 用户点了取消，任务还在烧 | 取消 = 改库 + 跨实例信号：排队中的拦下，正在跑的当场中止，且**不记成失败** |
 | 一个只读的验证也能拖住整个 API | `/verify` 同样投递队列：API 实例零执行，结果落库、可取消、能推 SSE |
 | 跨实例出问题只能靠时间戳猜 | 结构化日志 + W3C `traceparent` 跨进程传播：API、队列、worker 三段共用同一个 `trace_id` |
-| 案例修错了会一直带偏模型 | `DELETE /api/v1/cases/:id` 下架 + `CASE_RETENTION_DAYS` 保留期自动清理 |
+| 案例修错了会一直带偏模型 | `DELETE /api/v1/cases/:id` 下架；保留期清「太老的」、条数上限清「太多的」 |
+| 光看「成功」不知道含金量 | 记录实际跑了几条断言、补丁多大：仓库没测试就标成**编译级通过**，大补丁判「定位不准」，都不冒充真验证 |
+| 一次修复花多少钱说不清 | 每次任务记录 token 与成本；超预算就地收尾判未通过，不让它「修不动还硬修」 |
+| 凭什么说它真的能修 bug | `cmd/eval` 跑一组带已知 bug 的用例，输出成功率、平均轮数、耗时与成本（当前 5/5、6 轮、约 50s） |
 
 
 
@@ -182,6 +185,7 @@ cmd/
   worker/           纯执行层入口（只消费队列，不接 HTTP）
   cr/               CLI：cr fix / cr verify
   mcp/              MCP Server（stdio）
+  eval/             评估：跑一组已知 bug，输出成功率/轮数/耗时/成本
 internal/
   app/              组件装配（存储/Redis/队列/引擎/鉴权），供两个入口复用
   api/              gin 路由、SSE、任务投递、鉴权与限流中间件
@@ -191,20 +195,21 @@ internal/
                     写入异步化（Async 装饰器，只把 Add 变成入队）
   runner/           执行层：召回案例 → 加锁 → 跑 agent → 写结果 → 存案例（Fixer 三入口共用）
   queue/            任务队列接口 + RabbitMQ 实现 + 进程内降级
-  agent/            eino ADK 组装、system prompt、Fix 闭环、OnEvent 回调
+  agent/            eino ADK 组装、system prompt、Fix 闭环、OnEvent 回调、结果可信度判定
   tools/            5 个工具 + 越界防护 + 命令白名单
-  verify/           build → vet → test，失败输出压缩
-  workspace/        worktree 生命周期、diff（过滤二进制）
-  store/            Store 接口 + gorm/MySQL + 内存双实现
+  verify/           build → vet → test，统计实际跑了多少用例，失败输出压缩
+  workspace/        worktree 生命周期、diff（过滤二进制）、改动规模统计
+  store/            Store 接口 + gorm/MySQL + 内存双实现（含用量与成本列）
   broker/           事件总线接口 + Redis Pub/Sub + 进程内降级
   lock/             分布式锁接口 + Redis 实现 + 进程内降级
   cancel/           取消信号接口 + Redis 实现 + 进程内降级
   metrics/          指标注册表 + Prometheus 文本导出（API 与 worker 共用）
   logging/          slog 装配 + 自动注入 trace_id / request_id
   trace/            W3C traceparent 解析注入 + span 记录
-  config/           环境变量 + .env 加载
+  config/           config.yaml + .env 加载（凭据只在后者）
   mcpserver/        MCP 工具实现
-migrations/         建表脚本（001 建表 / 002 调用方 / 003 任务类型）
+eval/cases/         5 个用例：阈值边界 / 分页越界 / 空输入 / UTF-8 截断 / 错误包装
+migrations/         建表脚本（001 建表 / 002 调用方 / 003 任务类型 / 004 验收强度与成本）
 .github/workflows/  CI：windows-latest 上跑 gofmt → build → vet → test
 docker-compose.yml  redis:7-alpine + mysql:8.4 + rabbitmq:4-management + milvus:2.6.5(+etcd+minio)
 ```
@@ -223,27 +228,25 @@ docker-compose.yml  redis:7-alpine + mysql:8.4 + rabbitmq:4-management + milvus:
 docker compose up -d
 docker compose ps          # 六个都 healthy 再继续（redis/mysql/rabbitmq/milvus/etcd/minio）
 
-# 2. 配置凭据（密钥只放 .env，已在 .gitignore）
-cat > .env <<'EOF'
-OPENAI_BASE_URL=http://127.0.0.1:8788/v1
-OPENAI_API_KEY=你的模型密钥
-OPENAI_MODEL=deepseek-v4.1-flash
-REDIS_ADDR=127.0.0.1:6379
-MYSQL_DSN=root:codebug123@tcp(127.0.0.1:3306)/codebug?charset=utf8mb4&parseTime=true&loc=Local
-RABBITMQ_URL=amqp://codebug:codebug123@127.0.0.1:5672/
-
-# 调用方凭据：name:secret[:rpm[:task_rpm]]，逗号分隔
-API_KEYS=demo:sk-demo-change-me:600:20,ci:sk-ci-change-me:120:5
-MAX_INFLIGHT_PER_CALLER=5
-
-# 历史案例召回（Milvus 走 REST，不需要 SDK）
-MILVUS_ADDR=127.0.0.1:19530
-# 向量模型：本地 Ollama 的 bge-m3（1024 维）；hashing 是没模型时的兜底
-EMBEDDER=ollama
-OLLAMA_URL=http://127.0.0.1:11434
-EMBEDDING_MODEL=bge-m3
-EOF
+# 2. 配置凭据（只放凭据，模板见 .env.example）
+cp .env.example .env
+# 编辑 .env 填入：
+#   OPENAI_API_KEY   模型密钥（必填）
+#   OPENAI_BASE_URL  OpenAI 兼容端点；用官方 DeepSeek 可留空
+#   API_KEYS         调用方凭据 name:secret[:rpm[:task_rpm]]，逗号分隔
+#   MYSQL_DSN        连接串里嵌着密码，所以放这里
+#   RABBITMQ_URL     同上
 ```
+
+**其余配置一律在 `config.yaml` 里**（端口、模型名、超时、阈值、限流、日志），
+这份文件可以随仓库提交。加载优先级是「内置默认值 → `config.yaml` → 环境变量」，
+所以容器部署时用 `REDIS_ADDR=...` 覆盖即可，不必为环境差异重新打包。
+
+> **端口被本机 MySQL / Redis 抢占时会「连到别处」**：Windows 上 `127.0.0.1` 比 `0.0.0.0`
+> 更具体，而 Docker 发布在 `0.0.0.0:3306`、本机或 WSL 里的实例监听 `127.0.0.1:3306`，
+> 客户端会优先命中后者，表现为「容器健康、密码也对，却 Access denied」。
+> 这时把 `docker-compose.yml` 的映射改成 `13306:3306` / `16379:6379`，
+> 再同步 `.env` 的 `MYSQL_DSN` 与 `config.yaml` 的 `redis_addr` 即可。
 
 向量模型跑在宿主机上，不在 compose 里（复用已拉好的模型，不必再下载 1.2GB）：
 
@@ -253,7 +256,7 @@ ollama pull bge-m3          # 1.2GB，只需一次
 curl -s localhost:11434/api/tags   # 确认模型在
 ```
 
-没有 Ollama 就把 `EMBEDDER` 留成 `hashing`——用字符 n-gram 兜底，
+没有 Ollama 就把 `config.yaml` 里的 `embedder` 改成 `hashing`——用字符 n-gram 兜底，
 召回质量差一些（只能对字面重合敏感），但整条链路照样跑通。
 
 # 3. 构建
@@ -294,39 +297,63 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 
 ## 配置项
 
-| 环境变量 | 默认值 | 说明 |
+配置分两处，界线是「会不会泄漏」。
+
+### `.env` —— 只放凭据（已在 `.gitignore`）
+
+| 变量 | 必填 | 说明 |
 |---|---|---|
-| `OPENAI_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容端点 |
-| `OPENAI_API_KEY` | 空（必填） | 密钥，只走环境变量或 `.env` |
-| `OPENAI_MODEL` | `deepseek-chat` | 模型名 |
-| `HTTP_ADDR` | `:8787` | 监听地址 |
-| `INSTANCE_ID` | 随机 8 位 | 实例标识，排障用 |
-| `MAX_WORKERS` | `2` | 同时跑几个 agent（每个都要编译，别调大） |
-| `AGENT_MAX_ITERATIONS` | `40` | ReAct 轮数上限，防死循环烧钱 |
-| `AGENT_LLM_TIMEOUT_SEC` | `180` | 单次模型调用超时 |
-| `AGENT_VERIFY_TIMEOUT_SEC` | `300` | 单次 go test 超时 |
-| `MYSQL_DSN` | 空 | 为空则用内存存储 |
-| `REDIS_ADDR` | 空 | 为空则总线与锁退化为进程内 |
-| `REDIS_PASSWORD` / `REDIS_DB` / `REDIS_PREFIX` | 空 / `0` / `codebug` | 共用同一 Redis 时靠 prefix 隔离 |
-| `RABBITMQ_URL` | 空 | 为空则任务队列退化为进程内（重启丢任务） |
-| `QUEUE_NAME` | `codebug.tasks` | 主队列名；死信队列自动为 `<队列名>.dlq` |
-| `WORKER` | `true` | 本实例是否消费队列；纯 API 实例设 `false` |
-| `WORKER_METRICS_ADDR` | 空 | worker 的只读指标端口（如 `:19091`，注意 9091 被 Milvus 占了）；为空不监听 |
-| `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
-| `LOG_FORMAT` | `json` | `json`（给采集端）或 `text`（本地人读） |
-| `API_KEYS` | 空 | `name:secret[:rpm[:task_rpm]]`，逗号分隔；为空则不鉴权（启动告警）。**同名多条 = 轮换过渡期**（配额须一致） |
-| `RATE_LIMIT_RPM` | `120` | 每个调用方每分钟的通用请求上限，`0` 表示不限 |
-| `TASK_RATE_LIMIT_RPM` | `10` | 提交任务的每分钟上限，单独一个桶 |
-| `MAX_INFLIGHT_PER_CALLER` | `5` | 每个调用方同时在跑的任务上限（`0` 不限） |
-| `MILVUS_ADDR` | 空 | 为空则关闭历史案例召回（不写也不读） |
-| `CASE_COLLECTION` | `codebug_cases` | Milvus 集合名 |
-| `CASE_TOP_K` | `3` | 每次召回几条案例 |
-| `CASE_MIN_SCORE` | `0` | 相似度阈值；`0` 表示用 embedder 的推荐值（bge-m3 为 0.62，哈希为 0.25） |
-| `CASE_RETENTION_DAYS` | `90` | 案例保留天数，`0` 表示永不清理 |
-| `EMBEDDER` | `hashing` | 向量实现：`ollama`（本地模型）或 `hashing`（字符 n-gram 兜底） |
-| `OLLAMA_URL` | `http://127.0.0.1:11434` | 本地 Ollama 地址 |
-| `EMBEDDING_MODEL` | `bge-m3` | 向量模型名（维度启动时实测，不写死） |
-| `EMBEDDING_DIM` | `512` | 哈希向量的维度（用真模型时不生效） |
+| `OPENAI_API_KEY` | ✅ | 模型密钥，缺了直接启动失败 |
+| `OPENAI_BASE_URL` | | OpenAI 兼容端点；留空用 `config.yaml` 里的 `base_url` |
+| `API_KEYS` | | `name:secret[:rpm[:task_rpm]]`，逗号分隔；为空则不鉴权（启动告警）。**同名多条 = 轮换过渡期**（配额须一致） |
+| `MYSQL_DSN` | | 必须带 `parseTime=true`，否则 DATETIME 扫不进 `time.Time`；为空则用内存存储 |
+| `RABBITMQ_URL` | | 为空则任务队列退化为进程内（重启丢在跑的任务） |
+| `REDIS_PASSWORD` | | Redis 密码；地址在 `config.yaml` 里 |
+
+> 这六个变量的值即使写进 `config.yaml` 也不会被读取——它们根本不在配置文件的映射结构里，
+> 这一点有单元测试守着。
+
+### `config.yaml` —— 非敏感配置（可提交）
+
+| 键 | 默认值 | 说明 |
+|---|---|---|
+| `http_addr` | `:8787` | 监听地址 |
+| `worker` | `true` | 本实例是否消费队列；纯 API 实例设 `false` |
+| `worker_metrics_addr` | 空 | worker 的只读指标端口（如 `:19091`，注意 9091 被 Milvus 占了） |
+| `instance_id` | 随机 8 位 | 实例标识，排障用 |
+| `base_url` | `https://api.deepseek.com/v1` | OpenAI 兼容端点 |
+| `model` | `deepseek-chat` | 模型名 |
+| `max_iterations` | `40` | ReAct 轮数上限，防死循环烧钱 |
+| `llm_timeout_sec` | `180` | 单次模型调用超时 |
+| `verify_timeout_sec` | `300` | 单次 go build / vet / test 超时 |
+| `max_changed_files` | `10` | 补丁最多改几个文件，超了判「定位不准」（`0` 不限） |
+| `max_changed_lines` | `400` | 补丁增删行数上限（`0` 不限） |
+| `require_tests` | `false` | `true` 时仓库没有测试用例直接判未通过；默认 `false`，此时只是编译级通过 |
+| `token_budget` | `0` | 单次任务 token 上限，超了就地收尾判未通过（`0` 不限） |
+| `price_input_per_m` / `price_output_per_m` | `0` / `0` | 模型单价（元 / 百万 token），填了才折算成本；`0` 表示只记量 |
+| `redis_addr` | 空 | 为空则总线、锁、限流全部退化为进程内 |
+| `redis_db` / `redis_prefix` | `0` / `codebug` | 共用同一 Redis 时靠 prefix 隔离 |
+| `max_workers` | `2` | 同时跑几个 agent（每个都要编译，别调大） |
+| `queue_name` | `codebug.tasks` | 主队列名；死信队列自动为 `<队列名>.dlq` |
+| `repo_lock_ttl_sec` | `90` | 仓库锁过期时间，看门狗按 TTL/3 续约 |
+| `repo_lock_wait_sec` | `180` | 抢不到锁时最多排队等多久 |
+| `sse_poll_sec` | `10` | SSE 定时回查状态间隔（Pub/Sub 无历史，需要兜底） |
+| `rate_limit_rpm` | `120` | 每个调用方每分钟的通用请求上限，`0` 不限 |
+| `task_rate_limit_rpm` | `10` | 提交任务的每分钟上限，单独一个桶 |
+| `max_inflight_per_caller` | `5` | 每个调用方同时在跑的任务上限（`0` 不限） |
+| `milvus_addr` | 空 | 为空则关闭历史案例召回（不写也不读） |
+| `case_collection` | `codebug_cases` | Milvus 集合名 |
+| `case_top_k` | `3` | 每次召回几条案例 |
+| `case_min_score` | `0` | 相似度阈值；`0` 表示用 embedder 的推荐值（bge-m3 为 0.62，哈希为 0.25） |
+| `case_retention_days` | `90` | 案例保留天数，`0` 表示永不清理 |
+| `case_max_count` | `5000` | 案例条数上限，超出后删最旧的，`0` 表示不限 |
+| `embedder` | `hashing` | 向量实现：`ollama`（本地模型）或 `hashing`（字符 n-gram 兜底） |
+| `ollama_url` / `embedding_model` | `http://127.0.0.1:11434` / `bge-m3` | 本地向量模型（维度启动时实测，不写死） |
+| `embedding_dim` | `512` | 哈希向量维度（用真模型时不生效） |
+| `log_level` / `log_format` | `info` / `json` | `json` 给采集端，`text` 本地人读 |
+
+用别的配置文件：`CONFIG_FILE=/path/to/config.yaml`。
+显式指定却找不到文件会**直接报错**，不会静默回落到默认值。
 
 
 | `REPO_LOCK_TTL_SEC` | `90` | 仓库锁过期时间，看门狗按 TTL/3 续约 |
@@ -343,13 +370,13 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 |---|---|---|---|
 | `POST` | `/api/v1/tasks` | ✅ | 提交修复任务：落库 + 投递队列，返回 202 与 SSE 地址 |
 | `GET` | `/api/v1/tasks` | ✅ | 任务列表（最近 50 条） |
-| `GET` | `/api/v1/tasks/:id` | ✅ | 任务详情（含 diff、summary、耗时） |
+| `GET` | `/api/v1/tasks/:id` | ✅ | 任务详情（含 diff、summary、耗时、`tests_run`、改动范围、token 与成本） |
 | `GET` | `/api/v1/tasks/:id/steps` | ✅ | 执行步骤（审计用） |
 | `GET` | `/api/v1/tasks/:id/events` | ✅ | **SSE 实时事件流** |
 | `POST` | `/api/v1/tasks/:id/cancel` | ✅ | 取消任务：改库 + 跨实例信号；已结束返回 409，重复取消幂等 200 |
 | `POST` | `/api/v1/verify` | ✅ | 只跑 build/vet/test，同样投递队列（202 + 任务 ID），不改任何文件 |
 | `DELETE` | `/api/v1/cases/:id` | ✅ | 下架一条历史案例（ID 即任务 ID）；不存在回 404，案例库未启用回 409 |
-| `GET` | `/api/v1/stats` | ✅ | 成功率 / 平均轮数 / 平均耗时 / 在跑任务数 |
+| `GET` | `/api/v1/stats` | ✅ | 成功率 / 平均轮数 / 平均耗时 / 平均 token / 总成本 / 在跑任务数 |
 | `GET` | `/healthz` | ❌ | 健康检查 + 运行模式（探针拿不到密钥） |
 | `GET` | `/metrics` | ❌ | Prometheus 文本格式指标（HTTP 计数/耗时、任务统计、实例身份） |
 
@@ -615,12 +642,21 @@ Fixture：`D:/tmp-codebug-fixture`，折扣边界 `>` 应为 `>=`，补丁 2 行
 
 | **密钥不外泄** | Redis 桶名只有调用方名字（`codebug:rl:task:demo`），全仓库与日志中无明文 |
 | **密钥轮换** | 同名两把密钥都通过鉴权、`Callers()=1 / Len()=2`；各请求一次后第 3 次 429（共用同一份额度） |
-| `GET /api/v1/stats` | `{"total":3,"succeeded":3,"success_rate":1,"avg_steps":6,"avg_elapsed_ms":21546}` |
+| `GET /api/v1/stats` | `{"total":3,"succeeded":3,"success_rate":1,"avg_steps":6,"avg_elapsed_ms":21546,"avg_tokens":13200,"total_cost_micros":39600}` |
+| **评估集**（`cmd/eval`，5 个带测试的已知 bug） | 5/5 通过；平均 6 轮 / 49.6s / 13.2k tokens；每个用例都真跑满 2 条断言才被判通过；补丁均 1 文件 2~5 行 |
+| **验收守卫** | 零测试仓库 `tests_run=0`，`REQUIRE_TESTS=true` 时判 `notests`；补丁超 10 文件 / 400 行判 `scope`；两者都不再混进成功 |
+| **跑评估时暴露的旧 bug** | build 阶段原本用 `-o <临时目录> ./...`，纯库模块会直接报 `no main packages to build`——所有没有 main 包的仓库都会被判成编译失败。已改为普通 `go build ./...`，由 diff 的二进制过滤兜底 |
+| **成本计量** | 任务记录 `prompt_tokens / completion_tokens / total_tokens / cost_micros`；成本存整数微元（1 元 = 1e6），能直接 `SUM` / `AVG`。未配单价时为 0，表示「只记量、不计价」 |
 
 
 ## 测试
 
 ```bash
+# 评估：真调模型，跑一组已知 bug，输出成功率 / 平均轮数 / 耗时 / 成本
+# 5 个用例约 4 分钟。用例目录含 go.mod + problem.txt 即被识别。
+go run ./cmd/eval
+go run ./cmd/eval -only 01 -json eval/last.json   # 只跑一个，并留明细
+
 go test ./...                                   # 单测，无需中间件（miniredis 兜住 Redis 逻辑）
 
 # 集成测试（未设环境变量则自动跳过）
