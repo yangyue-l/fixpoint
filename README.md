@@ -201,11 +201,8 @@ internal/
   workspace/        worktree 生命周期、diff（过滤二进制）、改动规模统计
   store/            Store 接口 + gorm/MySQL + 内存双实现（含用量与成本列）
   broker/           事件总线接口 + Redis Pub/Sub + 进程内降级
-  lock/             分布式锁接口 + Redis 实现 + 进程内降级
-  cancel/           取消信号接口 + Redis 实现 + 进程内降级
-  metrics/          指标注册表 + Prometheus 文本导出（API 与 worker 共用）
-  logging/          slog 装配 + 自动注入 trace_id / request_id
-  trace/            W3C traceparent 解析注入 + span 记录
+  coord/            多实例协调：仓库级分布式锁 + 任务取消信号（都是 Redis + 进程内降级）
+  obs/              可观测性三件套：slog 装配、W3C traceparent、指标注册表
   config/           配置加载：.env（密钥）+ config.yaml（本地实配，不进仓库）
   mcpserver/        MCP 工具实现
 eval/cases/         5 个用例：阈值边界 / 分页越界 / 空输入 / UTF-8 截断 / 错误包装
@@ -213,6 +210,9 @@ migrations/         建表脚本（001 建表 / 002 调用方 / 003 任务类型
 .github/workflows/  CI：windows-latest 上跑 gofmt → build → vet → test
 docker-compose.yml  redis:7-alpine + mysql:8.4 + rabbitmq:4-management + milvus:2.6.5(+etcd+minio)
 ```
+
+逐个文件的职责、依赖方向见 [docs/structure.md](docs/structure.md)；
+任务/步骤/案例等数据结构的字段与状态机见 [docs/data-model.md](docs/data-model.md)。
 
 `workspace/` 里除了 worktree 生命周期，还有 `Sweep`：进程被 kill 时 `Close`
 根本没机会执行，留下的目录和 `.git/worktrees` 注册项会让下一次 `git worktree add`
@@ -664,7 +664,7 @@ go test ./...                                   # 单测，无需中间件（min
 
 # 集成测试（未设环境变量则自动跳过）
 $env:REDIS_ADDR="127.0.0.1:6379"
-go test ./internal/broker/ ./internal/lock/ ./internal/cancel/ -run Integration -v
+go test ./internal/broker/ ./internal/coord/ -run Integration -v
 
 $env:MYSQL_DSN="root:codebug123@tcp(127.0.0.1:3306)/codebug?charset=utf8mb4&parseTime=true&loc=Local"
 go test ./internal/store/ -run MySQL -v
@@ -712,7 +712,7 @@ CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：只跑 `windows-
 - **取消信号在没配 Redis 时只能取消本实例上的任务**：多实例部署下用户点了取消、任务却跑在别的实例上，这次取消会静默失效。`/healthz` 的 `cancel` 字段会显示 `local`，看到它就该补 `REDIS_ADDR`。
 - **取消与完成擦肩而过时按结果落库**：状态可能从 `canceled` 翻回 `succeeded`。宁可这样，也不丢掉一次已经跑完的真实修复。
 - **指标是每实例的**：worker 的指标端口默认不开（要设 `WORKER_METRICS_ADDR`），跨实例看总量得靠 Prometheus 按实例抓取后聚合。
-- **追踪没有瀑布图**：只有 `traceparent` + span 日志，没有 OTel 的采样、批量上报与跨语言语义约定。要看「哪个 span 慢」得自己按 `duration_ms` 排序；要接 Jaeger/Tempo 得把 `internal/trace` 换成 SDK。
+- **追踪没有瀑布图**：只有 `traceparent` + span 日志，没有 OTel 的采样、批量上报与跨语言语义约定。要看「哪个 span 慢」得自己按 `duration_ms` 排序；要接 Jaeger/Tempo 得把 `internal/obs` 里的追踪换成 SDK。
 - **日志没有采样与分级落盘**：全量写 stderr，靠采集端处理；`debug` 级别的日志量没做过压测。
 - **golangci-lint 还没进阻塞门禁**：见「测试」一节，配置未在本地验证过，先只报告不拦合并。
 - **只支持 Windows**。worktree、路径处理、`run_cmd` 的 `cmd.exe` 白名单都按 Windows 写的；也因此没有 Dockerfile——容器跑的是 Linux 用户态，一个跑不起来的镜像只是摆设。跨平台需要一轮真正的适配。
@@ -721,7 +721,7 @@ CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：只跑 `windows-
 
 1. **密钥热加载** —— 轮换已经能不停机，但每一步还得重启；重读 `.env` 才彻底免重启（Windows 上没有 SIGHUP，得走管理接口）
 2. **golangci-lint 转阻塞** —— 基线清零后摘掉 `continue-on-error`
-3. **接 OTel（可选）** —— 需要采样、批量上报或瀑布图时，把 `internal/trace` 换成 OTel SDK
+3. **接 OTel（可选）** —— 需要采样、批量上报或瀑布图时，把 `internal/obs` 里的追踪换成 OTel SDK
 4. **案例容量上限** —— 保留期之外再加条数上限
 5. **Linux/macOS 适配** —— 路径与命令白名单的平台差异，之后才谈得上 Dockerfile
 

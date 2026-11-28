@@ -22,9 +22,11 @@
 | `internal/workspace` | worktree 生命周期、diff、遗留清理 | 不要碰主工作区 |
 | `internal/verify` | build → vet → test + 输出压缩 | 不要相信模型的「已修复」 |
 | `internal/store` | 接口 + gorm/MySQL + 内存双实现 | 不要用 AutoMigrate |
-| `internal/broker` `lock` `cancel` | 三套「接口 + Redis + 进程内降级」 | 不要只写 Redis 实现 |
+| `internal/app` | 装配根：把存储/队列/引擎/鉴权接起来 | 不要在这里写业务逻辑 |
+| `internal/config` | 配置加载：`.env`（密钥）+ 本地 yaml（不进仓库） | 不要把模型密钥写进 yaml |
+| `internal/broker` `coord` `queue` `ratelimit` | 四套「接口 + 中间件实现 + 进程内降级」 | 不要只写中间件实现 |
 | `internal/cases` | 案例库：向量 + Milvus REST + 异步写 | 不要让它成为主链路依赖 |
-| `internal/metrics` `logging` `trace` | 指标 / 日志 / 追踪 | 不要引入重量级第三方 SDK |
+| `internal/obs` | 日志 / 追踪 / 指标三件套 | 不要引入重量级第三方 SDK |
 
 一句话概括分层：**HTTP 层不懂执行，执行层不懂 HTTP，两者只通过 store 与队列交换事实。**
 
