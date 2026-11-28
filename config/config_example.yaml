@@ -1,6 +1,6 @@
 # 配置模板。复制一份改成本地实配：
 #
-#   cp config_example.yaml config.yaml
+#   cp config/config_example.yaml config/config.yaml
 #
 # config.yaml 里含连接密码，已加入 .gitignore；这份只有占位符，可以提交。
 # 模型密钥与调用方密钥不在这里——它们只从 .env 读（见 .env.example）。
