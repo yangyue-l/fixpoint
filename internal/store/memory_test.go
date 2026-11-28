@@ -2,8 +2,55 @@ package store
 
 import (
 	"context"
+	"math"
 	"testing"
 )
+
+// TestMemoryDerivedCost 确认读出来的任务带「元」表示。
+//
+// 派生值必须在读取路径上填，而不是让调用方自己除 1e6——漏填的表现是
+// 响应里 cost_yuan 恒为 0，看起来像「这次没花钱」，比报错更难发现。
+func TestMemoryDerivedCost(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemory()
+
+	task := &Task{ID: "cost-1", RepoPath: "r", Problem: "p", Status: StatusPending}
+	if err := m.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	task.Status = StatusSucceeded
+	task.CostMicros = 25800 // 0.0258 元
+	if err := m.UpdateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := m.GetTask(ctx, "cost-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(got.CostYuan-0.0258) > 1e-9 {
+		t.Fatalf("cost_yuan 应为 0.0258，实际 %v", got.CostYuan)
+	}
+
+	list, err := m.ListTasks(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || math.Abs(list[0].CostYuan-0.0258) > 1e-9 {
+		t.Fatalf("列表里的元表示也要填好: %+v", list)
+	}
+
+	st, err := m.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(st.TotalCostYuan-0.0258) > 1e-9 {
+		t.Fatalf("统计里的元表示算错了: %v", st.TotalCostYuan)
+	}
+	if st.TotalCostMicros != 25800 {
+		t.Fatalf("微元才是聚合口径，不该被换算: %d", st.TotalCostMicros)
+	}
+}
 
 // TestMemoryCountInflight 覆盖并发配额的计数口径：
 // 只数 pending + running，终态不占配额；未启用鉴权的任务（Caller 为空）也不数。

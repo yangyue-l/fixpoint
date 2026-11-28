@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -205,6 +206,10 @@ func TestMySQLTaskLifecycle(t *testing.T) {
 		again.PromptTokens != 11400 || again.CompletionTokens != 1500 ||
 		again.TotalTokens != 12900 || again.CostMicros != 34800 {
 		t.Fatalf("验收强度/成本字段没落库: %+v", again)
+	}
+	// 元表示是读出来时算的派生值：34800 微元 = 0.0348 元
+	if math.Abs(again.CostYuan-0.0348) > 1e-9 {
+		t.Fatalf("cost_yuan 换算错了: %v", again.CostYuan)
 	}
 	if again.CreatedAt.IsZero() || again.UpdatedAt.IsZero() {
 		t.Fatalf("时间字段没扫出来: created=%v updated=%v", again.CreatedAt, again.UpdatedAt)

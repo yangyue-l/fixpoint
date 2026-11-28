@@ -57,6 +57,7 @@ func (m *Memory) GetTask(_ context.Context, id string) (*Task, error) {
 		return nil, ErrNotFound
 	}
 	cp := *t
+	cp.fillDerived()
 	return &cp, nil
 }
 
@@ -66,6 +67,7 @@ func (m *Memory) ListTasks(_ context.Context, limit int) ([]*Task, error) {
 	out := make([]*Task, 0, len(m.tasks))
 	for _, t := range m.tasks {
 		cp := *t
+		cp.fillDerived()
 		out = append(out, &cp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
@@ -147,6 +149,7 @@ func (m *Memory) Stats(_ context.Context) (*Stats, error) {
 		st.AvgElapsedM = float64(sumElapsed) / float64(st.Total)
 		st.AvgTokens = float64(sumTokens) / float64(st.Total)
 	}
+	st.TotalCostYuan = float64(st.TotalCostMicros) / 1e6
 	return st, nil
 }
 

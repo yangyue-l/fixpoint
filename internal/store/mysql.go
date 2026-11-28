@@ -114,6 +114,7 @@ func (m *MySQL) GetTask(ctx context.Context, id string) (*Task, error) {
 	if err != nil {
 		return nil, fmt.Errorf("查询任务失败: %w", err)
 	}
+	t.fillDerived()
 	return &t, nil
 }
 
@@ -125,6 +126,9 @@ func (m *MySQL) ListTasks(ctx context.Context, limit int) ([]*Task, error) {
 	var out []*Task
 	if err := m.db.WithContext(ctx).Order("created_at DESC").Limit(limit).Find(&out).Error; err != nil {
 		return nil, fmt.Errorf("查询任务列表失败: %w", err)
+	}
+	for _, t := range out {
+		t.fillDerived()
 	}
 	return out, nil
 }
@@ -202,6 +206,7 @@ func (m *MySQL) Stats(ctx context.Context) (*Stats, error) {
 	if st.Total > 0 {
 		st.SuccessRate = float64(st.Succeeded) / float64(st.Total)
 	}
+	st.TotalCostYuan = float64(st.TotalCostMicros) / 1e6
 
 	// 在跑的任务数单独查一次：上面那条按「已结束」过滤，减不出未结束的数量。
 	// 两条查询而不是一条 UNION，是为了让 SQL 一眼能读懂。

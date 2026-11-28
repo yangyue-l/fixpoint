@@ -74,6 +74,22 @@ type Task struct {
 	CompletionTokens int   `json:"completion_tokens" gorm:"column:completion_tokens"`
 	TotalTokens      int   `json:"total_tokens" gorm:"column:total_tokens"`
 	CostMicros       int64 `json:"cost_micros" gorm:"column:cost_micros"`
+
+	// CostYuan 是给人看的金额（元），由 CostMicros 换算，只出现在响应里。
+	//
+	// 为什么存两份：聚合必须用整数（浮点累加几万次会飘，金额飘是事故级问题），
+	// 但把微元直接丢给调用方等于让人自己做除法——「25800」没人能一眼看出是
+	// 2 分 5 厘 8 毫。所以库里存微元，响应里同时给元，各取所需。
+	// gorm:"-" 让它不进表，否则 AutoMigrate 会凭空多一列且与微元列不一致。
+	CostYuan float64 `json:"cost_yuan" gorm:"-"`
+}
+
+// fillDerived 填充只用于展示的派生字段。读取路径统一走它，避免漏填。
+func (t *Task) fillDerived() {
+	if t == nil {
+		return
+	}
+	t.CostYuan = float64(t.CostMicros) / 1e6
 }
 
 // KindOrFix 返回任务类型，空值按 fix 处理。
@@ -112,6 +128,9 @@ type Stats struct {
 	// 只看成功率会被「便宜但经常失败」的配置骗过去，成本必须一起看。
 	AvgTokens       float64 `json:"avg_tokens"`
 	TotalCostMicros int64   `json:"total_cost_micros"`
+	// TotalCostYuan 是上面的元表示：报表要的是「多少钱」，
+	// 而微元是给聚合用的中间量，不该成为调用方的必答题。
+	TotalCostYuan float64 `json:"total_cost_yuan"`
 }
 
 // Store 是存储层的唯一契约。
