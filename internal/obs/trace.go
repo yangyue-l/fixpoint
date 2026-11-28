@@ -1,4 +1,4 @@
-// Package trace 是最小可用的分布式追踪：W3C traceparent 的传播 + span 记录。
+// 追踪：最小可用的链路传播（W3C traceparent）与 span 记录。
 //
 // 为什么不引 OpenTelemetry：这个项目没有 collector，也没有 trace 后端，
 // 把 SDK 引进来只会得到「spans 生成了一堆、没人收」的结果，还多十几个依赖
@@ -12,7 +12,7 @@
 // 什么时候该用 OTel：需要采样策略、批量上报、跨语言链路、或者要接 Jaeger/
 // Tempo 看瀑布图的时候。到那一步，把这里换成 OTel 的 SDK 即可，
 // 传播格式是同一个标准，不需要改业务代码里的埋点位置。
-package trace
+package obs
 
 import (
 	"context"

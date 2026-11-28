@@ -1,4 +1,4 @@
-// Package metrics 是进程内的指标注册表与 Prometheus 文本导出。
+// 指标：进程内注册表与 Prometheus 文本导出。
 //
 // 为什么手写而不引 prometheus/client_golang：这里只需要十来个指标，引进来
 // 要多十几个传递依赖，还得接受它的全局注册表（测试之间会互相污染）。
@@ -7,7 +7,7 @@
 // 为什么单独成包：现在有两个进程要暴露指标——API 实例（HTTP 指标）和
 // worker（任务指标）。指标定义留在 api 包里的话，worker 要么复制一份，
 // 要么干脆没有。
-package metrics
+package obs
 
 import (
 	"fmt"
@@ -35,7 +35,7 @@ type series struct {
 }
 
 // New 构造注册表。
-func New() *Registry {
+func NewRegistry() *Registry {
 	return &Registry{
 		series: make(map[string]*series),
 		types:  make(map[string]string),

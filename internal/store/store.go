@@ -53,8 +53,9 @@ type Task struct {
 	Summary   string `json:"summary" gorm:"column:summary;type:text"`
 	Diff      string `json:"diff" gorm:"column:diff;type:mediumtext"`
 	Error     string `json:"error" gorm:"column:error;type:text"`
-	// Caller 是提交方标识（密钥摘要前缀，不含明文）。
-	// 为空表示未启用鉴权时提交的任务，这类任务不参与并发配额计算。
+	// Caller 是调用方名字（API Key 的 name 段），用于并发配额与日志标识。
+	// 换密钥时名字不变，所以配额不会被重置；为空表示未启用鉴权时提交的任务，
+	// 这类任务不参与并发配额计算。
 	Caller    string    `json:"caller" gorm:"column:api_key;size:64"`
 	CreatedAt time.Time `json:"created_at" gorm:"column:created_at;autoCreateTime"`
 	UpdatedAt time.Time `json:"updated_at" gorm:"column:updated_at;autoUpdateTime"`

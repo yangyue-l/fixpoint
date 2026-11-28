@@ -10,7 +10,7 @@ import (
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/coord"
 	"github.com/liu/codebug/internal/verify"
 )
 
@@ -42,10 +42,10 @@ func (f *fakeEngine) Model() string { return "fake-model" }
 // TestFixerTakesRepoLockBeforeEngine 是这次改动的核心断言：
 // 锁必须抢在引擎之前，否则「两个入口同时改一个仓库」还是会发生。
 func TestFixerTakesRepoLockBeforeEngine(t *testing.T) {
-	lk := lock.NewLocal()
+	lk := coord.NewLocalLocker()
 	repo := t.TempDir()
 
-	name, err := lock.RepoName(repo)
+	name, err := coord.RepoName(repo)
 	if err != nil {
 		t.Fatalf("算锁名失败: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestFixerTakesRepoLockBeforeEngine(t *testing.T) {
 // TestFixerSharesLockAndCases 覆盖共用内核的完整链路：
 // 召回结果注入引擎、hint 事件推给调用方、成功案例入库、锁用完即还。
 func TestFixerSharesLockAndCases(t *testing.T) {
-	lk := lock.NewLocal()
+	lk := coord.NewLocalLocker()
 	repo := t.TempDir()
 	fc := &fakeCases{recall: []cases.Case{
 		{ID: "old", Problem: "折扣边界错误", Summary: "改 >=", Diff: "-a\n+b", Score: 0.7},
@@ -119,7 +119,7 @@ func TestFixerSharesLockAndCases(t *testing.T) {
 	}
 
 	// 4) 锁已归还：同一个仓库能立刻再抢一次
-	name, err := lock.RepoName(repo)
+	name, err := coord.RepoName(repo)
 	if err != nil {
 		t.Fatalf("算锁名失败: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestFixerSharesLockAndCases(t *testing.T) {
 // TestFixerFailsOnEngineError 确认引擎报错时不会写案例库——
 // 没修好的东西进库只会污染下次的召回。
 func TestFixerFailsOnEngineError(t *testing.T) {
-	lk := lock.NewLocal()
+	lk := coord.NewLocalLocker()
 	fc := &fakeCases{}
 	eng := &fakeEngine{err: errors.New("模型超时")}
 	f := newFixer(eng, lk, fc, config.Config{
@@ -152,7 +152,7 @@ func TestFixerFailsOnEngineError(t *testing.T) {
 
 // TestFixerWithoutEngine 确认没引擎时报错而不是 panic。
 func TestFixerWithoutEngine(t *testing.T) {
-	f := NewFixer(nil, lock.NewLocal(), nil, config.Config{InstanceID: "test"})
+	f := NewFixer(nil, coord.NewLocalLocker(), nil, config.Config{InstanceID: "test"})
 	if _, err := f.Fix(context.Background(), Request{Repo: t.TempDir(), Problem: "x"}); err == nil {
 		t.Fatal("没有引擎应该报错")
 	}

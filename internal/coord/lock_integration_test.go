@@ -1,4 +1,4 @@
-package lock
+package coord
 
 import (
 	"context"
@@ -46,8 +46,8 @@ func integrationClients(t *testing.T) (*redis.Client, *redis.Client) {
 // 另一个实例就能同时改同一个仓库。
 func TestIntegrationWatchdogRenewal(t *testing.T) {
 	rdbA, rdbB := integrationClients(t)
-	la := NewRedis(rdbA, "itest")
-	lb := NewRedis(rdbB, "itest")
+	la := NewRedisLocker(rdbA, "itest")
+	lb := NewRedisLocker(rdbB, "itest")
 	ctx := context.Background()
 	name := "repo:watchdog-" + time.Now().Format("150405.000")
 
@@ -77,7 +77,7 @@ func TestIntegrationWatchdogRenewal(t *testing.T) {
 // TestIntegrationReleaseIsAtomic 确认释放走 Lua compare-and-delete。
 func TestIntegrationReleaseIsAtomic(t *testing.T) {
 	rdbA, _ := integrationClients(t)
-	la := NewRedis(rdbA, "itest")
+	la := NewRedisLocker(rdbA, "itest")
 	ctx := context.Background()
 	name := "repo:release-" + time.Now().Format("150405.000")
 

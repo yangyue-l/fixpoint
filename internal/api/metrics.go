@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/liu/codebug/internal/metrics"
+	"github.com/liu/codebug/internal/obs"
 )
 
 // httpMetrics 是 API 侧的指标句柄。
@@ -12,14 +12,14 @@ import (
 // 实现搬到了 internal/metrics（worker 也要暴露指标，指标定义不能只活在 api 里），
 // 这里只保留「API 该打哪些点」这件事。
 type httpMetrics struct {
-	reg      *metrics.Registry
-	requests *metrics.Counter
-	duration *metrics.Summary
+	reg      *obs.Registry
+	requests *obs.Counter
+	duration *obs.Summary
 }
 
-func newHTTPMetrics(reg *metrics.Registry) *httpMetrics {
+func newHTTPMetrics(reg *obs.Registry) *httpMetrics {
 	if reg == nil {
-		reg = metrics.New() // 单测里不需要外部注册表
+		reg = obs.NewRegistry() // 单测里不需要外部注册表
 	}
 	return &httpMetrics{
 		reg:      reg,

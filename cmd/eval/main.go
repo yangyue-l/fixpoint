@@ -28,7 +28,7 @@ import (
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/coord"
 	"github.com/liu/codebug/internal/runner"
 )
 
@@ -61,7 +61,7 @@ func main() {
 
 	// 进程内锁、空案例库：评估要测的是「模型 + 工具 + 验证」这条链本身，
 	// 不该让 Redis 或历史提示参与进来。
-	fixer := runner.NewFixer(agent.New(cfg), lock.NewLocal(), cases.Noop{}, cfg)
+	fixer := runner.NewFixer(agent.New(cfg), coord.NewLocalLocker(), cases.Noop{}, cfg)
 
 	fmt.Printf("模型: %s    用例: %d 个    重复: %d 次\n\n", cfg.Model, len(caseDirs), *repeat)
 

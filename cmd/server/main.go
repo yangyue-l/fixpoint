@@ -20,7 +20,7 @@ import (
 	"github.com/liu/codebug/internal/api"
 	"github.com/liu/codebug/internal/app"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/logging"
+	"github.com/liu/codebug/internal/obs"
 )
 
 func main() {
@@ -30,7 +30,7 @@ func main() {
 		log.Fatalf("加载配置失败: %v", err)
 	}
 	// 日志在读完配置后再装配：级别与格式来自配置
-	logging.Setup(cfg.LogLevel, cfg.LogFormat)
+	obs.Setup(cfg.LogLevel, cfg.LogFormat)
 	if envPath != "" {
 		slog.Info("已加载本地配置", "path", envPath)
 	}

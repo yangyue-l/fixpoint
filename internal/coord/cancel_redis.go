@@ -1,4 +1,4 @@
-package cancel
+package coord
 
 import (
 	"context"
@@ -16,37 +16,37 @@ import (
 //   - SET 负责让「还没开始跑」的任务在几秒后取出来时也能看到取消。
 //
 // 只广播会丢掉排队窗口里的取消，只写 key 则要等下一轮轮询才有反应。
-type Redis struct {
+type RedisSignal struct {
 	rdb    *redis.Client
 	prefix string
 }
 
 // RedisOptions 是 Redis 实现的构造参数。
-type RedisOptions struct {
+type SignalRedisOptions struct {
 	// Prefix 是 key/channel 的统一前缀，默认 "codebug"。
 	Prefix string
 }
 
 // NewRedis 创建基于 Redis 的取消信号。
-func NewRedis(rdb *redis.Client, opt RedisOptions) *Redis {
+func NewRedisSignal(rdb *redis.Client, opt SignalRedisOptions) *RedisSignal {
 	prefix := opt.Prefix
 	if prefix == "" {
 		prefix = "codebug"
 	}
-	return &Redis{rdb: rdb, prefix: prefix}
+	return &RedisSignal{rdb: rdb, prefix: prefix}
 }
 
 // Mode 实现 Signal。
-func (r *Redis) Mode() string { return "redis" }
+func (r *RedisSignal) Mode() string { return "redis" }
 
 // key 同时充当 key 与频道名：两者语义一致（都是「这个任务被取消了」），
 // 拆成两个名字只会让人在排障时多查一次。
-func (r *Redis) key(taskID string) string {
+func (r *RedisSignal) key(taskID string) string {
 	return r.prefix + ":cancel:" + taskID
 }
 
 // Request 实现 Signal。
-func (r *Redis) Request(ctx context.Context, taskID string) error {
+func (r *RedisSignal) Request(ctx context.Context, taskID string) error {
 	// 先留痕再广播。反过来的话，「广播已发、订阅者还没登记」这段窗口里
 	// 的取消会丢，而窗口长度取决于网络——没法靠调参消除。
 	if err := r.rdb.Set(ctx, r.key(taskID), "1", pendingTTL).Err(); err != nil {
@@ -63,7 +63,7 @@ func (r *Redis) Request(ctx context.Context, taskID string) error {
 // 顺序很关键：先 SUBSCRIBE 再查标记。
 // 反过来的话，「查完标记（还没有）→ 信号发出 → 订阅生效」这段窗口会漏，
 // 而这种漏是静默的：任务会照常跑完，用户以为自己点的取消没生效。
-func (r *Redis) Watch(ctx context.Context, taskID string) (<-chan struct{}, func()) {
+func (r *RedisSignal) Watch(ctx context.Context, taskID string) (<-chan struct{}, func()) {
 	out := make(chan struct{})
 	var once sync.Once
 	mark := func() { once.Do(func() { close(out) }) }
@@ -114,4 +114,4 @@ func (r *Redis) Watch(ctx context.Context, taskID string) (<-chan struct{}, func
 }
 
 // Close 实现 Signal。
-func (r *Redis) Close() error { return nil }
+func (r *RedisSignal) Close() error { return nil }

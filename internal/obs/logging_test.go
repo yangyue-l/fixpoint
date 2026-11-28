@@ -1,4 +1,4 @@
-package logging
+package obs
 
 import (
 	"bytes"
@@ -7,8 +7,6 @@ import (
 	"log"
 	"log/slog"
 	"testing"
-
-	"github.com/liu/codebug/internal/trace"
 )
 
 // TestHandlerInjectsTraceAndRequestID 是这套日志最核心的断言：
@@ -18,7 +16,7 @@ func TestHandlerInjectsTraceAndRequestID(t *testing.T) {
 	h := ctxHandler{Handler: slog.NewJSONHandler(&buf, nil)}
 	logger := slog.New(h)
 
-	ctx, _ := trace.Continue(context.Background(), "")
+	ctx, _ := Continue(context.Background(), "")
 	ctx = WithRequestID(ctx, "req-123")
 
 	logger.InfoContext(ctx, "任务开始", "task", "t1")
@@ -63,7 +61,7 @@ func TestWithAttrsKeepsInjection(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(ctxHandler{Handler: slog.NewJSONHandler(&buf, nil)}).With("instance", "a1")
 
-	ctx, _ := trace.Continue(context.Background(), "")
+	ctx, _ := Continue(context.Background(), "")
 	logger.InfoContext(ctx, "带字段的日志")
 
 	var rec map[string]any

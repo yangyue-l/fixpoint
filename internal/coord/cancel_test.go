@@ -1,4 +1,4 @@
-package cancel
+package coord
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 // TestLocalCancelBeforeWatch 覆盖最常见的取消时机：任务还在队列里排队，
 // 用户就已经点了取消。信号必须先留存，等任务真的跑起来时立刻生效。
 func TestLocalCancelBeforeWatch(t *testing.T) {
-	l := NewLocal()
+	l := NewLocalSignal()
 	defer func() { _ = l.Close() }()
 
 	if err := l.Request(context.Background(), "t1"); err != nil {
@@ -28,7 +28,7 @@ func TestLocalCancelBeforeWatch(t *testing.T) {
 
 // TestLocalCancelAfterWatch 覆盖任务正在跑时被取消。
 func TestLocalCancelAfterWatch(t *testing.T) {
-	l := NewLocal()
+	l := NewLocalSignal()
 	defer func() { _ = l.Close() }()
 
 	ch, stop := l.Watch(context.Background(), "t2")
@@ -48,7 +48,7 @@ func TestLocalCancelAfterWatch(t *testing.T) {
 // TestLocalIdempotent 确认重复取消不 panic。
 // 用户手抖点两次、或者客户端重试，都会走到这里。
 func TestLocalIdempotent(t *testing.T) {
-	l := NewLocal()
+	l := NewLocalSignal()
 	defer func() { _ = l.Close() }()
 
 	for i := 0; i < 3; i++ {
@@ -60,7 +60,7 @@ func TestLocalIdempotent(t *testing.T) {
 
 // TestLocalStopBeforeCancel 确认订阅被摘除后再取消不会重复 close 通道。
 func TestLocalStopBeforeCancel(t *testing.T) {
-	l := NewLocal()
+	l := NewLocalSignal()
 	defer func() { _ = l.Close() }()
 
 	ch, stop := l.Watch(context.Background(), "t4")
@@ -81,7 +81,7 @@ func TestLocalStopBeforeCancel(t *testing.T) {
 // TestLocalIsolation 确认取消只影响目标任务。
 // 这里错了的表现是「取消 A 把 B 也停了」，而且很难复现。
 func TestLocalIsolation(t *testing.T) {
-	l := NewLocal()
+	l := NewLocalSignal()
 	defer func() { _ = l.Close() }()
 
 	chB, stopB := l.Watch(context.Background(), "B")

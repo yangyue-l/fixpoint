@@ -19,15 +19,13 @@ import (
 
 	"github.com/liu/codebug/internal/auth"
 	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/cancel"
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
-	"github.com/liu/codebug/internal/metrics"
+	"github.com/liu/codebug/internal/coord"
+	"github.com/liu/codebug/internal/obs"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/ratelimit"
 	"github.com/liu/codebug/internal/store"
-	"github.com/liu/codebug/internal/trace"
 )
 
 // newID 生成任务 ID。
@@ -37,18 +35,18 @@ func newID() string { return uuid.NewString() }
 // 每加一个中间件只改这里，不动每个调用点。
 type Deps struct {
 	Store  store.Store
-	Bus    broker.Bus  // 为空则退化为进程内事件总线
-	Locker lock.Locker // 为空则退化为进程内锁
-	Queue  queue.Queue // 为空则退化为进程内队列
+	Bus    broker.Bus   // 为空则退化为进程内事件总线
+	Locker coord.Locker // 为空则退化为进程内锁
+	Queue  queue.Queue  // 为空则退化为进程内队列
 
 	Keys    *auth.Set         // 为空表示不启用鉴权
 	Limiter ratelimit.Limiter // 为空则退化为进程内限流
 	// Cancel 是跨实例的取消信号。为空则退化为进程内实现。
-	Cancel cancel.Signal
+	Cancel coord.Signal
 	// Cases 是案例库，只用于下架接口；为空则退化为空实现（下架直接拒绝）。
 	Cases cases.Store
 	// Metrics 是与 worker 共用的指标注册表；为空则自建一个。
-	Metrics *metrics.Registry
+	Metrics *obs.Registry
 	// CaseMode 是历史案例库的实现名（off / milvus），仅用于 /healthz 展示。
 	CaseMode string
 }
@@ -57,11 +55,11 @@ type Deps struct {
 type Server struct {
 	store    store.Store
 	bus      broker.Bus
-	locker   lock.Locker
+	locker   coord.Locker
 	queue    queue.Queue
 	keys     *auth.Set
 	limiter  ratelimit.Limiter
-	cancel   cancel.Signal
+	cancel   coord.Signal
 	caseMode string
 	worker   bool
 	cfg      config.Config
@@ -81,7 +79,7 @@ func New(cfg config.Config, d Deps) *Server {
 		d.Bus = broker.NewLocal()
 	}
 	if d.Locker == nil {
-		d.Locker = lock.NewLocal()
+		d.Locker = coord.NewLocalLocker()
 	}
 	if d.Queue == nil {
 		d.Queue = queue.NewLocal(cfg.MaxWorkers, 0)
@@ -93,7 +91,7 @@ func New(cfg config.Config, d Deps) *Server {
 		d.Keys = auth.New(nil)
 	}
 	if d.Cancel == nil {
-		d.Cancel = cancel.NewLocal()
+		d.Cancel = coord.NewLocalSignal()
 	}
 	if d.Cases == nil {
 		d.Cases = cases.Noop{}
@@ -183,13 +181,13 @@ func (s *Server) exposeMetrics(c *gin.Context) {
 	s.metrics.reg.Export(&b)
 
 	if st, err := s.store.Stats(c.Request.Context()); err == nil {
-		metrics.WriteTaskStats(&b, st.Succeeded, st.Failed, st.Inflight)
+		obs.WriteTaskStats(&b, st.Succeeded, st.Failed, st.Inflight)
 	} else {
 		// 库挂了也要输出 HTTP 指标：抓取端拿到半份数据，比拿到 500 有用得多
 		log.Printf("采集任务指标失败（本次只输出 HTTP 指标）: %v", err)
 	}
 
-	metrics.WriteInstanceInfo(&b, []string{
+	obs.WriteInstanceInfo(&b, []string{
 		"instance", s.cfg.InstanceID,
 		"model", s.cfg.Model,
 		"worker", strconv.FormatBool(s.cfg.Worker),
@@ -260,8 +258,8 @@ func (s *Server) createTask(c *gin.Context) {
 
 // traceParentFrom 取出当前请求的 traceparent，供下游（队列 / worker）继续传播。
 func traceParentFrom(c *gin.Context) string {
-	if ids, ok := trace.FromContext(c.Request.Context()); ok {
-		return trace.Format(ids)
+	if ids, ok := obs.FromContext(c.Request.Context()); ok {
+		return obs.Format(ids)
 	}
 	return ""
 }

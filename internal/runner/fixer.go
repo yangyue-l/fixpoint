@@ -11,7 +11,7 @@ import (
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/coord"
 	"github.com/liu/codebug/internal/verify"
 )
 
@@ -52,7 +52,7 @@ type Engine interface {
 // MCP 和 CLI 只需要「给我结果」。这条边界划清楚，三个入口才能真正共用一套逻辑。
 type Fixer struct {
 	engine Engine
-	locker lock.Locker
+	locker coord.Locker
 	cases  cases.Store
 	cfg    config.Config
 }
@@ -61,14 +61,14 @@ type Fixer struct {
 //
 // 这里显式判空再转接口：*agent.Engine 的 nil 装进接口会变成「非 nil 接口」，
 // 后面那句 f.engine == nil 就永远不成立，nil 指针照样被调用。
-func NewFixer(engine *agent.Engine, locker lock.Locker, cs cases.Store, cfg config.Config) *Fixer {
+func NewFixer(engine *agent.Engine, locker coord.Locker, cs cases.Store, cfg config.Config) *Fixer {
 	if engine == nil {
 		return newFixer(nil, locker, cs, cfg)
 	}
 	return newFixer(engine, locker, cs, cfg)
 }
 
-func newFixer(engine Engine, locker lock.Locker, cs cases.Store, cfg config.Config) *Fixer {
+func newFixer(engine Engine, locker coord.Locker, cs cases.Store, cfg config.Config) *Fixer {
 	return &Fixer{engine: engine, locker: locker, cases: cs, cfg: cfg}
 }
 
@@ -107,7 +107,7 @@ func (f *Fixer) Fix(ctx context.Context, req Request) (*agent.Report, error) {
 		return nil, fmt.Errorf("获取仓库锁失败: %w", err)
 	}
 	defer func() {
-		if relErr := h.Release(context.Background()); relErr != nil && !errors.Is(relErr, lock.ErrLockLost) {
+		if relErr := h.Release(context.Background()); relErr != nil && !errors.Is(relErr, coord.ErrLockLost) {
 			log.Printf("[%s] 释放仓库锁失败（%s）: %v", f.cfg.InstanceID, req.CaseID, relErr)
 		}
 	}()
@@ -236,8 +236,8 @@ func (f *Fixer) saveCase(ctx context.Context, req Request, rep *agent.Report) {
 }
 
 // acquireRepoLock 抢仓库级分布式锁，抢不到就在 cfg.RepoLockWait 内排队。
-func (f *Fixer) acquireRepoLock(ctx context.Context, repo string) (*lock.Handle, error) {
-	name, err := lock.RepoName(repo)
+func (f *Fixer) acquireRepoLock(ctx context.Context, repo string) (*coord.Handle, error) {
+	name, err := coord.RepoName(repo)
 	if err != nil {
 		return nil, err
 	}

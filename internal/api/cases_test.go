@@ -9,7 +9,7 @@ import (
 	"github.com/liu/codebug/internal/broker"
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/coord"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/store"
 	"time"
@@ -40,7 +40,7 @@ func newCaseServer(t *testing.T, cs cases.Store, mode string) *Server {
 	return New(config.Config{Model: "test-model", MaxWorkers: 1}, Deps{
 		Store:    store.NewMemory(),
 		Bus:      broker.NewLocal(),
-		Locker:   lock.NewLocal(),
+		Locker:   coord.NewLocalLocker(),
 		Queue:    queue.NewLocal(1, 0),
 		Cases:    cs,
 		CaseMode: mode,

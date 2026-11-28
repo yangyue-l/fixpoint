@@ -1,4 +1,4 @@
-// Package logging 统一日志格式，并把请求/追踪上下文注入每一条日志。
+// 日志：统一格式，并把请求/追踪上下文注入每一条日志。
 //
 // 为什么用 slog 而不是继续 log.Printf：多实例下排查靠的是「按 trace_id 或
 // request_id 过滤」，而那要求日志是结构化的。slog 是标准库，零依赖。
@@ -6,7 +6,7 @@
 // 为什么还留一条 log.Printf 的桥：存量调用点有几十处，一次性全改既费时
 // 又容易改错。桥接之后它们照样输出 JSON，只是没有字段——新代码用 slog
 // 带字段，老代码保持原样，格式却统一了。
-package logging
+package obs
 
 import (
 	"context"
@@ -14,8 +14,6 @@ import (
 	"log/slog"
 	"os"
 	"strings"
-
-	"github.com/liu/codebug/internal/trace"
 )
 
 // ctxKeyRequestID 是 context 里存放请求 ID 的键。
@@ -83,7 +81,7 @@ type ctxHandler struct {
 // Handle 实现 slog.Handler。
 func (h ctxHandler) Handle(ctx context.Context, r slog.Record) error {
 	if ctx != nil {
-		if ids, ok := trace.FromContext(ctx); ok {
+		if ids, ok := FromContext(ctx); ok {
 			r.AddAttrs(
 				slog.String("trace_id", ids.Trace),
 				slog.String("span_id", ids.Span),

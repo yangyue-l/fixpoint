@@ -11,10 +11,10 @@ import (
 
 	"github.com/liu/codebug/internal/broker"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/coord"
+	"github.com/liu/codebug/internal/obs"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/store"
-	"github.com/liu/codebug/internal/trace"
 )
 
 func newObserveServer(t *testing.T) *Server {
@@ -23,7 +23,7 @@ func newObserveServer(t *testing.T) *Server {
 	return New(config.Config{Model: "test-model", InstanceID: "inst-a", MaxWorkers: 1}, Deps{
 		Store:  store.NewMemory(),
 		Bus:    broker.NewLocal(),
-		Locker: lock.NewLocal(),
+		Locker: coord.NewLocalLocker(),
 		Queue:  queue.NewLocal(1, 0),
 	})
 }
@@ -136,7 +136,7 @@ func TestTracePropagation(t *testing.T) {
 	mem := store.NewMemory()
 	q := &recordingQueue{}
 	srv := New(config.Config{Model: "test-model", MaxWorkers: 1}, Deps{
-		Store: mem, Bus: broker.NewLocal(), Locker: lock.NewLocal(), Queue: q,
+		Store: mem, Bus: broker.NewLocal(), Locker: coord.NewLocalLocker(), Queue: q,
 	})
 
 	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
@@ -152,7 +152,7 @@ func TestTracePropagation(t *testing.T) {
 
 	// 响应头回写：调用方拿它去日志里找整条链路
 	back := w.Header().Get("traceparent")
-	ids, ok := trace.ParseTraceParent(back)
+	ids, ok := obs.ParseTraceParent(back)
 	if !ok {
 		t.Fatalf("响应里的 traceparent 不合法: %q", back)
 	}
@@ -167,7 +167,7 @@ func TestTracePropagation(t *testing.T) {
 	if len(q.jobs) != 1 {
 		t.Fatalf("应投递 1 条消息，实际 %d", len(q.jobs))
 	}
-	jobIDs, ok := trace.ParseTraceParent(q.jobs[0].TraceParent)
+	jobIDs, ok := obs.ParseTraceParent(q.jobs[0].TraceParent)
 	if !ok {
 		t.Fatalf("队列消息里的 traceparent 不合法: %q", q.jobs[0].TraceParent)
 	}
@@ -181,7 +181,7 @@ func TestTraceWithGarbageHeader(t *testing.T) {
 	mem := store.NewMemory()
 	q := &recordingQueue{}
 	srv := New(config.Config{Model: "test-model", MaxWorkers: 1}, Deps{
-		Store: mem, Bus: broker.NewLocal(), Locker: lock.NewLocal(), Queue: q,
+		Store: mem, Bus: broker.NewLocal(), Locker: coord.NewLocalLocker(), Queue: q,
 	})
 
 	req := httptest.NewRequest("POST", "/api/v1/tasks", strings.NewReader(`{"repo":"D:/x","problem":"p"}`))
@@ -193,7 +193,7 @@ func TestTraceWithGarbageHeader(t *testing.T) {
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("坏头不该让请求失败，实际 %d: %s", w.Code, w.Body.String())
 	}
-	if ids, ok := trace.ParseTraceParent(w.Header().Get("traceparent")); !ok || len(ids.Trace) != 32 {
+	if ids, ok := obs.ParseTraceParent(w.Header().Get("traceparent")); !ok || len(ids.Trace) != 32 {
 		t.Fatalf("应该新开一条合法链路，实际 %q", w.Header().Get("traceparent"))
 	}
 }

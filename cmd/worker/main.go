@@ -24,8 +24,7 @@ import (
 
 	"github.com/liu/codebug/internal/app"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/logging"
-	"github.com/liu/codebug/internal/metrics"
+	"github.com/liu/codebug/internal/obs"
 )
 
 func main() {
@@ -35,7 +34,7 @@ func main() {
 		log.Fatalf("加载配置失败: %v", err)
 	}
 	cfg.Worker = true // worker 二进制的唯一职责就是消费
-	logging.Setup(cfg.LogLevel, cfg.LogFormat)
+	obs.Setup(cfg.LogLevel, cfg.LogFormat)
 	if envPath != "" {
 		slog.Info("已加载本地配置", "path", envPath)
 	}
@@ -93,11 +92,11 @@ func startMetricsServer(cfg config.Config, a *app.App) *http.Server {
 		var b strings.Builder
 		a.Metrics.Export(&b)
 		if st, err := a.Store.Stats(r.Context()); err == nil {
-			metrics.WriteTaskStats(&b, st.Succeeded, st.Failed, st.Inflight)
+			obs.WriteTaskStats(&b, st.Succeeded, st.Failed, st.Inflight)
 		} else {
 			log.Printf("采集任务指标失败（本次只输出进程内指标）: %v", err)
 		}
-		metrics.WriteInstanceInfo(&b, []string{
+		obs.WriteInstanceInfo(&b, []string{
 			"instance", cfg.InstanceID,
 			"model", cfg.Model,
 			"worker", "true",

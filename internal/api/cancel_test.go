@@ -9,9 +9,8 @@ import (
 	"testing"
 
 	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/cancel"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/coord"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/store"
 )
@@ -41,12 +40,12 @@ func (s *recordingSignal) Watch(context.Context, string) (<-chan struct{}, func(
 func (s *recordingSignal) Mode() string { return "recording" }
 func (s *recordingSignal) Close() error { return nil }
 
-func newCancelServer(t *testing.T, mem *store.Memory, sig cancel.Signal) *Server {
+func newCancelServer(t *testing.T, mem *store.Memory, sig coord.Signal) *Server {
 	t.Helper()
 	return New(config.Config{Model: "test-model", MaxWorkers: 1}, Deps{
 		Store:  mem,
 		Bus:    broker.NewLocal(),
-		Locker: lock.NewLocal(),
+		Locker: coord.NewLocalLocker(),
 		Queue:  queue.NewLocal(1, 0),
 		Cancel: sig,
 	})

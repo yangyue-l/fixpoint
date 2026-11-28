@@ -1,4 +1,4 @@
-package lock
+package coord
 
 import (
 	"context"
@@ -30,26 +30,26 @@ return 0
 `)
 
 // Redis 是 Redis 实现的 Locker。
-type Redis struct {
+type RedisLocker struct {
 	rdb    *redis.Client
 	prefix string
 }
 
 // NewRedis 创建 Redis 锁。prefix 需与事件总线一致，便于按项目隔离。
-func NewRedis(rdb *redis.Client, prefix string) *Redis {
+func NewRedisLocker(rdb *redis.Client, prefix string) *RedisLocker {
 	if prefix == "" {
 		prefix = "codebug"
 	}
-	return &Redis{rdb: rdb, prefix: prefix}
+	return &RedisLocker{rdb: rdb, prefix: prefix}
 }
 
 // Mode 实现 Locker。
-func (l *Redis) Mode() string { return "redis" }
+func (l *RedisLocker) Mode() string { return "redis" }
 
-func (l *Redis) key(name string) string { return l.prefix + ":lock:" + name }
+func (l *RedisLocker) key(name string) string { return l.prefix + ":lock:" + name }
 
 // Acquire 实现 Locker。
-func (l *Redis) Acquire(ctx context.Context, name string, ttl time.Duration) (*Handle, error) {
+func (l *RedisLocker) Acquire(ctx context.Context, name string, ttl time.Duration) (*Handle, error) {
 	if ttl <= 0 {
 		return nil, fmt.Errorf("锁 %s 的 TTL 必须大于 0", name)
 	}
@@ -95,11 +95,11 @@ func (l *Redis) Acquire(ctx context.Context, name string, ttl time.Duration) (*H
 }
 
 // AcquireWait 实现 Locker。
-func (l *Redis) AcquireWait(ctx context.Context, name string, ttl, wait time.Duration) (*Handle, error) {
+func (l *RedisLocker) AcquireWait(ctx context.Context, name string, ttl, wait time.Duration) (*Handle, error) {
 	return waitAcquire(ctx, name, wait, func(ctx context.Context) (*Handle, error) {
 		return l.Acquire(ctx, name, ttl)
 	})
 }
 
 // Close 实现 Locker。
-func (l *Redis) Close() error { return nil }
+func (l *RedisLocker) Close() error { return nil }

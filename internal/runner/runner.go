@@ -20,14 +20,12 @@ import (
 
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/cancel"
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
-	"github.com/liu/codebug/internal/metrics"
+	"github.com/liu/codebug/internal/coord"
+	"github.com/liu/codebug/internal/obs"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/store"
-	"github.com/liu/codebug/internal/trace"
 )
 
 // taskTimeout 是单次任务的硬上限。agent 会自己控制轮数，
@@ -39,13 +37,13 @@ type Deps struct {
 	Engine *agent.Engine
 	Store  store.Store
 	Bus    broker.Bus
-	Locker lock.Locker
-	Cancel cancel.Signal
+	Locker coord.Locker
+	Cancel coord.Signal
 	Cases  cases.Store
 	Cfg    config.Config
 	// Metrics 是本进程的指标注册表，为空时用一个丢弃的注册表——
 	// 单测里没人看指标，这样就不必在每个调用点判空。
-	Metrics *metrics.Registry
+	Metrics *obs.Registry
 }
 
 // Runner 消费队列并执行任务。
@@ -59,14 +57,14 @@ type Runner struct {
 //
 // worker 不接业务 HTTP，没有这些数字就只能靠日志数「跑了几个、几个失败」。
 type runMetrics struct {
-	tasks  *metrics.Counter
-	active *metrics.Gauge
+	tasks  *obs.Counter
+	active *obs.Gauge
 }
 
 // New 构造执行器。
 func New(d Deps) *Runner {
 	if d.Metrics == nil {
-		d.Metrics = metrics.New()
+		d.Metrics = obs.NewRegistry()
 	}
 	return &Runner{
 		d:  d,
@@ -215,8 +213,8 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 
 	// 接上提交任务那次请求的链路（老消息没有 traceparent 就新开一条），
 	// 再为这次执行开一个 span：跨实例排查靠的就是 trace_id 一致。
-	runCtx, _ = trace.Continue(runCtx, job.TraceParent)
-	runCtx, span := trace.Start(runCtx, "task."+task.KindOrFix())
+	runCtx, _ = obs.Continue(runCtx, job.TraceParent)
+	runCtx, span := obs.Start(runCtx, "task."+task.KindOrFix())
 	defer func() { span.End("task_id", task.ID, "status", string(task.Status)) }()
 
 	defer func() {

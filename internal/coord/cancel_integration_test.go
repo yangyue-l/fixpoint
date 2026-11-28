@@ -1,4 +1,4 @@
-package cancel
+package coord
 
 import (
 	"context"
@@ -42,8 +42,8 @@ func TestIntegrationCrossInstanceCancel(t *testing.T) {
 	ra, rb := integrationPair(t)
 	prefix := "codebug-test-" + time.Now().Format("150405.000000")
 
-	api := NewRedis(ra, RedisOptions{Prefix: prefix})    // 收请求的那个实例
-	worker := NewRedis(rb, RedisOptions{Prefix: prefix}) // 跑任务的那个实例
+	api := NewRedisSignal(ra, SignalRedisOptions{Prefix: prefix})    // 收请求的那个实例
+	worker := NewRedisSignal(rb, SignalRedisOptions{Prefix: prefix}) // 跑任务的那个实例
 	defer func() { _ = api.Close() }()
 	defer func() { _ = worker.Close() }()
 
@@ -75,8 +75,8 @@ func TestIntegrationCancelBeforeWatch(t *testing.T) {
 	ra, rb := integrationPair(t)
 	prefix := "codebug-test-" + time.Now().Format("150405.000000")
 
-	api := NewRedis(ra, RedisOptions{Prefix: prefix})
-	worker := NewRedis(rb, RedisOptions{Prefix: prefix})
+	api := NewRedisSignal(ra, SignalRedisOptions{Prefix: prefix})
+	worker := NewRedisSignal(rb, SignalRedisOptions{Prefix: prefix})
 
 	taskID := "task-pending"
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

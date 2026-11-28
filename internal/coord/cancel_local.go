@@ -1,4 +1,4 @@
-package cancel
+package coord
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 // 它的能力边界必须说清楚：只能取消本进程内跑的任务。
 // 多实例部署下用户点了取消、任务却在别的实例上——这个实现看不见，
 // 所以 app 层会在降级时打一条明确的告警，而不是悄悄少一个功能。
-type Local struct {
+type LocalSignal struct {
 	mu       sync.Mutex
 	watchers map[string]map[int]chan struct{} // 任务 → 订阅者
 	pending  map[string]time.Time             // 已请求、还没被取走的取消
@@ -20,18 +20,18 @@ type Local struct {
 }
 
 // NewLocal 构造进程内取消信号。
-func NewLocal() *Local {
-	return &Local{
+func NewLocalSignal() *LocalSignal {
+	return &LocalSignal{
 		watchers: make(map[string]map[int]chan struct{}),
 		pending:  make(map[string]time.Time),
 	}
 }
 
 // Mode 实现 Signal。
-func (l *Local) Mode() string { return "local" }
+func (l *LocalSignal) Mode() string { return "local" }
 
 // Request 实现 Signal。
-func (l *Local) Request(_ context.Context, taskID string) error {
+func (l *LocalSignal) Request(_ context.Context, taskID string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -51,7 +51,7 @@ func (l *Local) Request(_ context.Context, taskID string) error {
 }
 
 // Watch 实现 Signal。
-func (l *Local) Watch(_ context.Context, taskID string) (<-chan struct{}, func()) {
+func (l *LocalSignal) Watch(_ context.Context, taskID string) (<-chan struct{}, func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -83,7 +83,7 @@ func (l *Local) Watch(_ context.Context, taskID string) (<-chan struct{}, func()
 }
 
 // pruneLocked 清掉过期的取消标记，避免长期运行时 map 无限增长。
-func (l *Local) pruneLocked() {
+func (l *LocalSignal) pruneLocked() {
 	if len(l.pending) < 1024 {
 		return
 	}
@@ -96,7 +96,7 @@ func (l *Local) pruneLocked() {
 }
 
 // Close 实现 Signal。
-func (l *Local) Close() error {
+func (l *LocalSignal) Close() error {
 	log.Printf("取消信号（进程内实现）已关闭：剩余 %d 条待消费标记", len(l.pending))
 	return nil
 }

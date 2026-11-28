@@ -7,9 +7,8 @@ import (
 
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/cancel"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/coord"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/store"
 	"github.com/liu/codebug/internal/verify"
@@ -39,12 +38,12 @@ func (b *blockingEngine) Model() string { return "blocking" }
 func TestHandleCanceledByCaller(t *testing.T) {
 	ctx := context.Background()
 	mem := store.NewMemory()
-	sig := cancel.NewLocal()
+	sig := coord.NewLocalSignal()
 	eng := &blockingEngine{started: make(chan struct{})}
 
 	cfg := config.Config{InstanceID: "test", RepoLockTTL: time.Minute}
 	r := New(Deps{Store: mem, Bus: broker.NewLocal(), Cancel: sig, Cfg: cfg})
-	r.fx = newFixer(eng, lock.NewLocal(), nil, cfg) // 换成可控的假引擎
+	r.fx = newFixer(eng, coord.NewLocalLocker(), nil, cfg) // 换成可控的假引擎
 
 	repo := t.TempDir()
 	task := &store.Task{ID: "t-cancel", RepoPath: repo, Problem: "边界错", Status: store.StatusPending}
@@ -93,8 +92,8 @@ func TestHandleCanceledBeforeStart(t *testing.T) {
 	eng := &blockingEngine{started: make(chan struct{})}
 
 	cfg := config.Config{InstanceID: "test", RepoLockTTL: time.Minute}
-	r := New(Deps{Store: mem, Bus: broker.NewLocal(), Cancel: cancel.NewLocal(), Cfg: cfg})
-	r.fx = newFixer(eng, lock.NewLocal(), nil, cfg) // 换成可控的假引擎
+	r := New(Deps{Store: mem, Bus: broker.NewLocal(), Cancel: coord.NewLocalSignal(), Cfg: cfg})
+	r.fx = newFixer(eng, coord.NewLocalLocker(), nil, cfg) // 换成可控的假引擎
 
 	task := &store.Task{ID: "t-pending-cancel", RepoPath: t.TempDir(), Problem: "x", Status: store.StatusCanceled}
 	if err := mem.CreateTask(ctx, task); err != nil {

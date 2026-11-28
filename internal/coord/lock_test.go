@@ -1,4 +1,4 @@
-package lock
+package coord
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 )
 
 // newTestLockers 在同一个内存 Redis 上建两个 Locker，模拟两个服务实例。
-func newTestLockers(t *testing.T) (*Redis, *Redis, *miniredis.Miniredis) {
+func newTestLockers(t *testing.T) (*RedisLocker, *RedisLocker, *miniredis.Miniredis) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	opt := &redis.Options{Addr: mr.Addr(), Protocol: 2}
@@ -23,7 +23,7 @@ func newTestLockers(t *testing.T) (*Redis, *Redis, *miniredis.Miniredis) {
 		_ = a.Close()
 		_ = b.Close()
 	})
-	return NewRedis(a, "t"), NewRedis(b, "t"), mr
+	return NewRedisLocker(a, "t"), NewRedisLocker(b, "t"), mr
 }
 
 // TestRedisLockExclusive 是核心断言：同一把锁同时只能有一个持有者。
@@ -194,7 +194,7 @@ func TestRepoName(t *testing.T) {
 
 // TestLocalLock 确认降级实现的互斥与排队行为。
 func TestLocalLock(t *testing.T) {
-	l := NewLocal()
+	l := NewLocalLocker()
 	ctx := context.Background()
 
 	h, err := l.Acquire(ctx, "repo:x", time.Second)

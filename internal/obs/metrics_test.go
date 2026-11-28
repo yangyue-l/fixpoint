@@ -1,4 +1,4 @@
-package metrics
+package obs
 
 import (
 	"strings"
@@ -16,7 +16,7 @@ func render(t *testing.T, r *Registry) string {
 
 // TestCounterAndGauge 覆盖计数与 gauge 的基本语义。
 func TestCounterAndGauge(t *testing.T) {
-	r := New()
+	r := NewRegistry()
 	reqs := r.Counter("codebug_http_requests_total", "HTTP 请求总数")
 	active := r.Gauge("codebug_active", "在跑的任务数")
 
@@ -46,7 +46,7 @@ func TestCounterAndGauge(t *testing.T) {
 // 不归一化的话，`route=x,code=200` 与 `code=200,route=x` 会导出两行
 // 标签完全相同的指标，Prometheus 抓取端会整批报错——不是只丢一条。
 func TestLabelOrderIsNormalized(t *testing.T) {
-	r := New()
+	r := NewRegistry()
 	c := r.Counter("codebug_x_total", "x")
 
 	c.Inc("method", "GET", "route", "/a")
@@ -65,7 +65,7 @@ func TestLabelOrderIsNormalized(t *testing.T) {
 //
 // 只出 _sum 不出 _count 的话，算不出平均值；只出 _count 则算不出总量。
 func TestSummaryEmitsSumAndCount(t *testing.T) {
-	r := New()
+	r := NewRegistry()
 	d := r.Summary("codebug_latency_seconds", "耗时")
 	d.Observe(1500*time.Millisecond, "route", "/a")
 	d.Observe(500*time.Millisecond, "route", "/a")
@@ -94,7 +94,7 @@ func TestEscapeLabel(t *testing.T) {
 		t.Fatalf("转义不对:\n got=%s\nwant=%s", got, want)
 	}
 
-	r := New()
+	r := NewRegistry()
 	c := r.Counter("codebug_y_total", "y")
 	c.Inc("instance", raw) // 传原始值，导出时才转义
 	if out := render(t, r); !strings.Contains(out, want) {
@@ -105,7 +105,7 @@ func TestEscapeLabel(t *testing.T) {
 // TestConcurrentUse 确认并发计数不丢样本也不 panic。
 // 指标是在请求路径上打的，必然并发写。
 func TestConcurrentUse(t *testing.T) {
-	r := New()
+	r := NewRegistry()
 	c := r.Counter("codebug_z_total", "z")
 	var wg sync.WaitGroup
 	for i := 0; i < 50; i++ {

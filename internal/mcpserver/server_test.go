@@ -9,7 +9,7 @@ import (
 
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/coord"
 	"github.com/liu/codebug/internal/runner"
 )
 
@@ -17,7 +17,7 @@ import (
 // 只验证协议层，不触碰模型，所以不需要 API Key 也能跑。
 func TestToolsRegistered(t *testing.T) {
 	ctx := context.Background()
-	server := New(runner.NewFixer(agent.New(config.Config{}), lock.NewLocal(), nil, config.Config{}))
+	server := New(runner.NewFixer(agent.New(config.Config{}), coord.NewLocalLocker(), nil, config.Config{}))
 
 	clientT, serverT := mcp.NewInMemoryTransports()
 	go func() { _ = server.Run(ctx, serverT) }()

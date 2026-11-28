@@ -12,7 +12,7 @@ import (
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/broker"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/coord"
 	"github.com/liu/codebug/internal/store"
 )
 
@@ -22,7 +22,7 @@ func newTestServer(t *testing.T) (*Server, *store.Memory, *broker.Local) {
 	mem := store.NewMemory()
 	bus := broker.NewLocal()
 	cfg := config.Config{Model: "test-model", SSEPollInterval: 50 * time.Millisecond}
-	srv := New(cfg, Deps{Store: mem, Bus: bus, Locker: lock.NewLocal()})
+	srv := New(cfg, Deps{Store: mem, Bus: bus, Locker: coord.NewLocalLocker()})
 	return srv, mem, bus
 }
 

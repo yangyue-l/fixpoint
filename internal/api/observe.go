@@ -8,8 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
-	"github.com/liu/codebug/internal/logging"
-	"github.com/liu/codebug/internal/trace"
+	"github.com/liu/codebug/internal/obs"
 )
 
 // ctxKeyRequestID 是 gin.Context 里存放请求 ID 的键（同时也会进 request context，
@@ -30,7 +29,7 @@ func (s *Server) requestIDMiddleware() gin.HandlerFunc {
 		c.Set(ctxKeyRequestID, id)
 		// 同时塞进 request context：日志 handler 是从 context 里取这些标识的，
 		// 只放 gin.Context 的话 slog 看不见。
-		c.Request = c.Request.WithContext(logging.WithRequestID(c.Request.Context(), id))
+		c.Request = c.Request.WithContext(obs.WithRequestID(c.Request.Context(), id))
 		c.Header("X-Request-ID", id) // 回写响应头：调用方拿着它就能问「这次为什么慢」
 		c.Next()
 	}
@@ -43,7 +42,7 @@ func (s *Server) requestIDMiddleware() gin.HandlerFunc {
 // 真正需要 span 的是任务执行那种跨实例、耗时以分钟计的工作。
 func (s *Server) traceMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ctx, tp := trace.Continue(c.Request.Context(), c.GetHeader("traceparent"))
+		ctx, tp := obs.Continue(c.Request.Context(), c.GetHeader("traceparent"))
 		c.Request = c.Request.WithContext(ctx)
 		// 回写 traceparent：调用方拿它就能在日志里找到整条链路，
 		// 也是把「我这次请求」和「它触发的任务」对上号的唯一凭据。

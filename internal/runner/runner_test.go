@@ -9,8 +9,8 @@ import (
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/broker"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
-	"github.com/liu/codebug/internal/metrics"
+	"github.com/liu/codebug/internal/coord"
+	"github.com/liu/codebug/internal/obs"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/store"
 )
@@ -21,7 +21,7 @@ func newTestRunner(t *testing.T) (*Runner, *store.Memory) {
 	r := New(Deps{
 		Store:  mem,
 		Bus:    broker.NewLocal(),
-		Locker: lock.NewLocal(),
+		Locker: coord.NewLocalLocker(),
 		Cfg:    config.Config{InstanceID: "test"},
 	})
 	return r, mem
@@ -74,9 +74,9 @@ func TestHandleCountsMetrics(t *testing.T) {
 
 	run := func(eng *fakeEngine) string {
 		mem := store.NewMemory()
-		reg := metrics.New()
+		reg := obs.NewRegistry()
 		r := New(Deps{Store: mem, Bus: broker.NewLocal(), Cfg: cfg, Metrics: reg})
-		r.fx = newFixer(eng, lock.NewLocal(), nil, cfg) // 换成可控的假引擎
+		r.fx = newFixer(eng, coord.NewLocalLocker(), nil, cfg) // 换成可控的假引擎
 
 		task := &store.Task{ID: "t-mx", RepoPath: repo, Problem: "x", Status: store.StatusPending}
 		if err := mem.CreateTask(ctx, task); err != nil {
@@ -117,7 +117,7 @@ func TestHandleVerifyTask(t *testing.T) {
 
 	cfg := config.Config{InstanceID: "test"}
 	r := New(Deps{Store: mem, Bus: broker.NewLocal(), Cfg: cfg})
-	r.fx = newFixer(eng, lock.NewLocal(), nil, cfg) // 换成可控的假引擎
+	r.fx = newFixer(eng, coord.NewLocalLocker(), nil, cfg) // 换成可控的假引擎
 
 	repo := t.TempDir()
 	task := &store.Task{ID: "t-verify", RepoPath: repo, Kind: store.TaskKindVerify, Status: store.StatusPending}

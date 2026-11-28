@@ -11,7 +11,7 @@ import (
 
 	"github.com/liu/codebug/internal/broker"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/coord"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/store"
 )
@@ -47,7 +47,7 @@ func TestCreateTaskPublishesJob(t *testing.T) {
 	mem := store.NewMemory()
 	q := &recordingQueue{}
 	srv := New(config.Config{Model: "test-model", MaxWorkers: 2}, Deps{
-		Store: mem, Bus: broker.NewLocal(), Locker: lock.NewLocal(), Queue: q,
+		Store: mem, Bus: broker.NewLocal(), Locker: coord.NewLocalLocker(), Queue: q,
 	})
 
 	body := `{"repo":"D:/tmp/x","problem":"边界错","max_iterations":7,"allow_test_edit":true}`
@@ -95,7 +95,7 @@ func TestVerifyRepoEnqueues(t *testing.T) {
 	mem := store.NewMemory()
 	q := &recordingQueue{}
 	srv := New(config.Config{Model: "test-model", MaxWorkers: 2}, Deps{
-		Store: mem, Bus: broker.NewLocal(), Locker: lock.NewLocal(), Queue: q,
+		Store: mem, Bus: broker.NewLocal(), Locker: coord.NewLocalLocker(), Queue: q,
 	})
 
 	w := httptest.NewRecorder()
@@ -136,7 +136,7 @@ func TestVerifyRepoEnqueues(t *testing.T) {
 func TestCreateTaskPublishFailure(t *testing.T) {
 	mem := store.NewMemory()
 	srv := New(config.Config{Model: "test-model", MaxWorkers: 2}, Deps{
-		Store: mem, Bus: broker.NewLocal(), Locker: lock.NewLocal(), Queue: failingQueue{},
+		Store: mem, Bus: broker.NewLocal(), Locker: coord.NewLocalLocker(), Queue: failingQueue{},
 	})
 
 	body := `{"repo":"D:/tmp/x","problem":"边界错"}`

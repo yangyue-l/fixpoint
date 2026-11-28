@@ -18,11 +18,10 @@ import (
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/auth"
 	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/cancel"
 	"github.com/liu/codebug/internal/cases"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
-	"github.com/liu/codebug/internal/metrics"
+	"github.com/liu/codebug/internal/coord"
+	"github.com/liu/codebug/internal/obs"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/ratelimit"
 	"github.com/liu/codebug/internal/runner"
@@ -35,8 +34,8 @@ type App struct {
 	Cfg     config.Config
 	Store   store.Store
 	Bus     broker.Bus
-	Locker  lock.Locker
-	Cancel  cancel.Signal
+	Locker  coord.Locker
+	Cancel  coord.Signal
 	Queue   queue.Queue
 	Keys    *auth.Set
 	Limiter ratelimit.Limiter
@@ -44,7 +43,7 @@ type App struct {
 	Engine  *agent.Engine
 	// Metrics 是本进程的指标注册表，API 与 worker 共用同一个：
 	// 同进程既接 HTTP 又消费队列时（默认配置），一次抓取就能看到两边的数字。
-	Metrics *metrics.Registry
+	Metrics *obs.Registry
 
 	rdb *redis.Client
 }
@@ -52,7 +51,7 @@ type App struct {
 // Build 按配置装配全部组件。任何一项连不上都直接失败，
 // 不静默降级——配了中间件就是奔着多实例去的，悄悄退回单机版会让人排查一整晚。
 func Build(ctx context.Context, cfg config.Config) (*App, error) {
-	a := &App{Cfg: cfg, Engine: agent.New(cfg), Metrics: metrics.New()}
+	a := &App{Cfg: cfg, Engine: agent.New(cfg), Metrics: obs.NewRegistry()}
 
 	// 先把上次进程被 kill 时留下的 worktree 清掉。放在这里而不是各 main 里：
 	// server 与 worker 都要做，漏一个就会出现「跑久了建不了 worktree」这种偏门故障。
@@ -232,13 +231,13 @@ func buildBus(cfg config.Config, rdb *redis.Client) broker.Bus {
 }
 
 // buildLocker 按是否连上 Redis 组装仓库锁。
-func buildLocker(cfg config.Config, rdb *redis.Client) lock.Locker {
+func buildLocker(cfg config.Config, rdb *redis.Client) coord.Locker {
 	if rdb == nil {
 		log.Println("未配置 REDIS_ADDR：仓库锁退化为进程内实现（仅单进程内互斥）")
-		return lock.NewLocal()
+		return coord.NewLocalLocker()
 	}
 	log.Printf("仓库锁走 Redis SET NX PX（TTL %s，排队上限 %s）", cfg.RepoLockTTL, cfg.RepoLockWait)
-	return lock.NewRedis(rdb, cfg.RedisPrefix)
+	return coord.NewRedisLocker(rdb, cfg.RedisPrefix)
 }
 
 // buildQueue 按是否配置 RABBITMQ_URL 组装任务队列。
@@ -263,12 +262,12 @@ func buildQueue(cfg config.Config) (queue.Queue, error) {
 //
 // 降级后果必须说清楚：进程内实现只能取消本实例上的任务。
 // 多实例部署下用户点了取消、任务却跑在别的实例上，这次取消就静默失效了。
-func buildCancel(cfg config.Config, rdb *redis.Client) cancel.Signal {
+func buildCancel(cfg config.Config, rdb *redis.Client) coord.Signal {
 	if rdb == nil {
 		log.Println("未配置 REDIS_ADDR：取消信号退化为进程内实现（只能取消本实例上的任务）")
-		return cancel.NewLocal()
+		return coord.NewLocalSignal()
 	}
-	return cancel.NewRedis(rdb, cancel.RedisOptions{Prefix: cfg.RedisPrefix})
+	return coord.NewRedisSignal(rdb, coord.SignalRedisOptions{Prefix: cfg.RedisPrefix})
 }
 
 // buildLimiter 按是否连上 Redis 组装限流器。

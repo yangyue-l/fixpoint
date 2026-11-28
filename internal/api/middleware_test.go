@@ -12,7 +12,7 @@ import (
 	"github.com/liu/codebug/internal/auth"
 	"github.com/liu/codebug/internal/broker"
 	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/lock"
+	"github.com/liu/codebug/internal/coord"
 	"github.com/liu/codebug/internal/ratelimit"
 	"github.com/liu/codebug/internal/store"
 )
@@ -32,7 +32,7 @@ func newAuthServer(t *testing.T, rawKeys string, cfg config.Config) *Server {
 	return New(cfg, Deps{
 		Store:   store.NewMemory(),
 		Bus:     broker.NewLocal(),
-		Locker:  lock.NewLocal(),
+		Locker:  coord.NewLocalLocker(),
 		Queue:   &recordingQueue{},
 		Keys:    auth.New(keys),
 		Limiter: ratelimit.NewLocal(),
