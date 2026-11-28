@@ -93,8 +93,8 @@ func TestEnvFloat(t *testing.T) {
 // TestLoadDefaults 确认关键默认值不会悄悄变。
 // 这些数字直接决定并发、超时与保留期，改错了很难从行为上看出来。
 func TestLoadDefaults(t *testing.T) {
-	// config.yaml 现在就在包目录里。不切到临时目录的话，这个用例会读到
-	// 开发机上的本地实配，"默认值" 断言就成了「取决于谁的机器」。
+	// 项目根的 config.yaml 是本地实配。测试要保证「找不到配置文件」这条路径，
+	// 所以切到临时目录，别让开发机上的配置影响断言。
 	t.Chdir(t.TempDir())
 	for _, k := range []string{
 		"MAX_WORKERS", "AGENT_MAX_ITERATIONS", "REPO_LOCK_TTL_SEC",

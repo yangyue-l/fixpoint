@@ -173,13 +173,12 @@ func resolveConfigPath(paths []string) (path string, explicit bool) {
 		}
 		return "", true
 	}
-	// 依次尝试：当前目录 → 包内。包内那份是本地实配（不进仓库），
-	// 从仓库根跑 ./bin/server.exe 时命中的是第三条；
-	// 从 cmd/xxx 里 go run 时命中的是第四条。不确定就用 CONFIG_FILE 指定。
+	// 依次尝试：当前目录 → 上一级（从 cmd/xxx 里 go run 时命中）。
+	// 根目录的 config.yaml 是本地实配（不进仓库），config_example.yaml 才是模板；
+	// 位置不确定就用 CONFIG_FILE 指定。
 	for _, p := range []string{
 		"config.yaml", "config.yml",
-		"internal/config/config.yaml", "internal/config/config.yml",
-		"../internal/config/config.yaml",
+		"../config.yaml", "../config.yml",
 	} {
 		if isFile(p) {
 			return p, false
