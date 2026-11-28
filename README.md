@@ -206,7 +206,7 @@ internal/
   metrics/          指标注册表 + Prometheus 文本导出（API 与 worker 共用）
   logging/          slog 装配 + 自动注入 trace_id / request_id
   trace/            W3C traceparent 解析注入 + span 记录
-  config/           config.yaml + .env 加载（凭据只在后者）
+  config/           配置加载：.env（密钥）+ config.yaml（本地实配，不进仓库）
   mcpserver/        MCP 工具实现
 eval/cases/         5 个用例：阈值边界 / 分页越界 / 空输入 / UTF-8 截断 / 错误包装
 migrations/         建表脚本（001 建表 / 002 调用方 / 003 任务类型 / 004 验收强度与成本）
@@ -228,25 +228,27 @@ docker-compose.yml  redis:7-alpine + mysql:8.4 + rabbitmq:4-management + milvus:
 docker compose up -d
 docker compose ps          # 六个都 healthy 再继续（redis/mysql/rabbitmq/milvus/etcd/minio）
 
-# 2. 配置凭据（只放凭据，模板见 .env.example）
-cp .env.example .env
-# 编辑 .env 填入：
+# 2. 配置
+cp .env.example .env                                                 # 密钥
+cp internal/config/config_example.yaml internal/config/config.yaml   # 其余配置
+
+# .env 只放密钥：
 #   OPENAI_API_KEY   模型密钥（必填）
-#   OPENAI_BASE_URL  OpenAI 兼容端点；用官方 DeepSeek 可留空
 #   API_KEYS         调用方凭据 name:secret[:rpm[:task_rpm]]，逗号分隔
-#   MYSQL_DSN        连接串里嵌着密码，所以放这里
-#   RABBITMQ_URL     同上
+#   OPENAI_BASE_URL  OpenAI 兼容端点；用官方 DeepSeek 可留空
 ```
 
-**其余配置一律在 `config.yaml` 里**（端口、模型名、超时、阈值、限流、日志），
-这份文件可以随仓库提交。加载优先级是「内置默认值 → `config.yaml` → 环境变量」，
-所以容器部署时用 `REDIS_ADDR=...` 覆盖即可，不必为环境差异重新打包。
+其余配置（端口、模型名、超时、阈值、限流、日志，以及带密码的连接串）都在
+`internal/config/config.yaml` 里。**这份文件含密码，已在 `.gitignore` 中**，
+仓库里只有同目录的 `config_example.yaml` 模板。加载优先级是
+「内置默认值 → `config.yaml` → 环境变量」，所以容器部署时用 `REDIS_ADDR=...`
+覆盖即可，不必为环境差异重新打包。
 
 > **端口被本机 MySQL / Redis 抢占时会「连到别处」**：Windows 上 `127.0.0.1` 比 `0.0.0.0`
 > 更具体，而 Docker 发布在 `0.0.0.0:3306`、本机或 WSL 里的实例监听 `127.0.0.1:3306`，
 > 客户端会优先命中后者，表现为「容器健康、密码也对，却 Access denied」。
-> 这时把 `docker-compose.yml` 的映射改成 `13306:3306` / `16379:6379`，
-> 再同步 `.env` 的 `MYSQL_DSN` 与 `config.yaml` 的 `redis_addr` 即可。
+> 这时不用改 compose，把 `config.yaml` 里的连接串换成 IPv6 回环即可：
+> `tcp([::1]:3306)` 与 `redis_addr: "[::1]:6379"`。
 
 向量模型跑在宿主机上，不在 compose 里（复用已拉好的模型，不必再下载 1.2GB）：
 
@@ -297,23 +299,23 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 
 ## 配置项
 
-配置分两处，界线是「会不会泄漏」。
+配置分两处，界线是「要不要提交」：密钥进 `.env`，其余（含带密码的连接串）
+进 `internal/config/config.yaml`，而后者本身不进仓库。
 
-### `.env` —— 只放凭据（已在 `.gitignore`）
+### `.env` —— 只放密钥（已在 `.gitignore`）
 
 | 变量 | 必填 | 说明 |
 |---|---|---|
 | `OPENAI_API_KEY` | ✅ | 模型密钥，缺了直接启动失败 |
-| `OPENAI_BASE_URL` | | OpenAI 兼容端点；留空用 `config.yaml` 里的 `base_url` |
+| `OPENAI_BASE_URL` | | OpenAI 兼容端点；留空用配置文件里的 `base_url` |
 | `API_KEYS` | | `name:secret[:rpm[:task_rpm]]`，逗号分隔；为空则不鉴权（启动告警）。**同名多条 = 轮换过渡期**（配额须一致） |
-| `MYSQL_DSN` | | 必须带 `parseTime=true`，否则 DATETIME 扫不进 `time.Time`；为空则用内存存储 |
-| `RABBITMQ_URL` | | 为空则任务队列退化为进程内（重启丢在跑的任务） |
-| `REDIS_PASSWORD` | | Redis 密码；地址在 `config.yaml` 里 |
 
-> 这六个变量的值即使写进 `config.yaml` 也不会被读取——它们根本不在配置文件的映射结构里，
-> 这一点有单元测试守着。
+> 模型密钥与调用方密钥即使写进配置文件也不会被读取——它们根本不在配置结构里，
+> 这一点有单元测试守着。连接串是例外：它可能带密码，靠 `.gitignore` 兜。
 
-### `config.yaml` —— 非敏感配置（可提交）
+### `internal/config/config.yaml` —— 本地实配（不进仓库）
+
+模板是同目录的 `config_example.yaml`，`cp` 一份改改就能跑。
 
 | 键 | 默认值 | 说明 |
 |---|---|---|
@@ -331,8 +333,11 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 | `require_tests` | `false` | `true` 时仓库没有测试用例直接判未通过；默认 `false`，此时只是编译级通过 |
 | `token_budget` | `0` | 单次任务 token 上限，超了就地收尾判未通过（`0` 不限） |
 | `price_input_per_m` / `price_output_per_m` | `0` / `0` | 模型单价（元 / 百万 token），填了才折算成本；`0` 表示只记量 |
+| `mysql_dsn` | 空 | 为空则用内存存储；必须带 `parseTime=true`，否则 DATETIME 扫不进 `time.Time` |
+| `rabbitmq_url` | 空 | 为空则任务队列退化为进程内（重启丢在跑的任务） |
 | `redis_addr` | 空 | 为空则总线、锁、限流全部退化为进程内 |
 | `redis_db` / `redis_prefix` | `0` / `codebug` | 共用同一 Redis 时靠 prefix 隔离 |
+| `redis_password` | 空 | Redis 密码 |
 | `max_workers` | `2` | 同时跑几个 agent（每个都要编译，别调大） |
 | `queue_name` | `codebug.tasks` | 主队列名；死信队列自动为 `<队列名>.dlq` |
 | `repo_lock_ttl_sec` | `90` | 仓库锁过期时间，看门狗按 TTL/3 续约 |
@@ -355,10 +360,8 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 用别的配置文件：`CONFIG_FILE=/path/to/config.yaml`。
 显式指定却找不到文件会**直接报错**，不会静默回落到默认值。
 
-
-| `REPO_LOCK_TTL_SEC` | `90` | 仓库锁过期时间，看门狗按 TTL/3 续约 |
-| `REPO_LOCK_WAIT_SEC` | `180` | 抢不到锁最多排队多久，超时任务失败 |
-| `SSE_POLL_SEC` | `10` | SSE 定时回查状态的间隔（Pub/Sub 无历史，需要兜底） |
+不加参数时的查找顺序是「当前目录 → `internal/config/`」。任意配置项都能用
+环境变量覆盖（`REDIS_ADDR`、`MAX_WORKERS`…），优先级最高。
 
 ---
 
