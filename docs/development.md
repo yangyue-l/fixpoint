@@ -169,7 +169,7 @@ go run ./cmd/eval -json eval/last.json  # 留明细，便于和上一次的数�
 
 | 现象 | 原因与处理 |
 |---|---|
-| 容器 healthy、密码也对，却报 `Access denied` 或 `NOAUTH Authentication required` | WSL 的 `wslrelay` 占了 `127.0.0.1:3306 / 6379`。Windows 上更具体的绑定优先，所以 `127.0.0.1:端口` 打到的其实是 WSL 里那个实例。**不用改 compose**，把 `internal/config/config.yaml` 里的连接串换成 IPv6 回环（`tcp([::1]:3306)`、`redis_addr: "[::1]:6379"`）即可 |
+| 容器 healthy、密码也对，却报 `Access denied` 或 `NOAUTH Authentication required` | WSL 的 `wslrelay` 占了 `127.0.0.1:3306 / 6379`。Windows 上更具体的绑定优先，所以 `127.0.0.1:端口` 打到的其实是 WSL 里那个实例。**不用改 compose**，把 `config.yaml` 里的连接串换成 IPv6 回环（`tcp([::1]:3306)`、`redis_addr: "[::1]:6379"`）即可 |
 | `missing go.sum entry` / `cannot find module providing package` | 模块缓存解压出了空目录。删掉 `D:/Cache/go-mod/<module>@<ver>` 再 `go mod download <module>` |
 | `go mod tidy` 报错（segmentio 测试依赖） | 用 `go mod tidy` 前先备份 `go.mod`/`go.sum`；实在不行就逐个 `go get <pkg>` |
 | `go install golangci-lint@...` 失败 | 这个环境的模块解析会把传递依赖拉到不兼容版本。CI 里用的是预编译二进制，不受影响 |

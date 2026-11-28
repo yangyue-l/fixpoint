@@ -22,7 +22,8 @@ code_review/
 ├── go.mod / go.sum              模块定义（Go 1.26，仅在 Windows 下验证）
 ├── docker-compose.yml           redis / mysql / rabbitmq / milvus(+etcd+minio)
 ├── .env.example                 密钥模板：模型密钥、调用方密钥
-├── internal/config/config_example.yaml   配置模板：端口、超时、连接串
+├── config_example.yaml          配置模板：端口、超时、连接串
+├── config.yaml                  本地实配（含密码，不进仓库；由模板复制而来）
 ├── README.md                    总览：为什么这么设计、实测数据
 ├── CHANGELOG.md                 按能力演进记录取舍与验证
 ├── docs/                        本目录：api / operations / development / structure / data-model
@@ -110,7 +111,7 @@ code_review/
     │   └── metrics.go           指标注册表 + Prometheus 文本导出（手写，不引 SDK）
     │
     ├── config/                  配置
-    │   ├── config.go            Config、Load、环境变量覆盖、默认查找路径
+    │   ├── config.go            Config、Load、环境变量覆盖、默认查找路径（模板在项目根）
     │   ├── file.go              fileConfig（yaml 结构）与默认值
     │   └── dotenv.go            .env 解析（已存在的环境变量不覆盖）
     │
