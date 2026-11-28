@@ -173,6 +173,16 @@ func TestMySQLTaskLifecycle(t *testing.T) {
 	got.Summary = "把 > 改成 >="
 	got.Diff = "diff --git a/discount.go b/discount.go"
 	got.Error = "上一轮残留的错误"
+	// 验收强度与成本：这几列必须一起验。
+	// UpdateTask 用的是白名单 Select，漏一个字段的表现不是报错，
+	// 而是「写进去了但永远读不回来」——最安静的那种失效。
+	got.TestsRun = 7
+	got.ChangedFiles = 1
+	got.ChangedLines = 2
+	got.PromptTokens = 11400
+	got.CompletionTokens = 1500
+	got.TotalTokens = 12900
+	got.CostMicros = 34800
 	if err := st.UpdateTask(ctx, got); err != nil {
 		t.Fatalf("更新任务失败: %v", err)
 	}
@@ -190,6 +200,11 @@ func TestMySQLTaskLifecycle(t *testing.T) {
 	}
 	if again.Error != "" {
 		t.Fatalf("error 应该被清空，实际 %q", again.Error)
+	}
+	if again.TestsRun != 7 || again.ChangedFiles != 1 || again.ChangedLines != 2 ||
+		again.PromptTokens != 11400 || again.CompletionTokens != 1500 ||
+		again.TotalTokens != 12900 || again.CostMicros != 34800 {
+		t.Fatalf("验收强度/成本字段没落库: %+v", again)
 	}
 	if again.CreatedAt.IsZero() || again.UpdatedAt.IsZero() {
 		t.Fatalf("时间字段没扫出来: created=%v updated=%v", again.CreatedAt, again.UpdatedAt)
@@ -218,6 +233,10 @@ func TestMySQLTaskLifecycle(t *testing.T) {
 	}
 	if stats.SuccessRate <= 0 || stats.SuccessRate > 1 {
 		t.Fatalf("成功率越界: %v", stats.SuccessRate)
+	}
+	// 成本统计走的是 SUM/AVG 聚合，字段没落库时这里会是 0 而不是报错
+	if stats.AvgTokens <= 0 {
+		t.Fatalf("平均 token 应该大于 0，实际 %v", stats.AvgTokens)
 	}
 }
 

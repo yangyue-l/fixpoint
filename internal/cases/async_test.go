@@ -21,6 +21,7 @@ type fakeStore struct {
 	recall     []Case
 	deleted    []string
 	deleteFrom []time.Time
+	trimMax    []int
 }
 
 func (f *fakeStore) Add(ctx context.Context, c Case) error {
@@ -60,6 +61,13 @@ func (f *fakeStore) DeleteBefore(_ context.Context, cutoff time.Time) (int64, er
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleteFrom = append(f.deleteFrom, cutoff)
+	return 1, nil
+}
+
+func (f *fakeStore) Trim(_ context.Context, max int) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.trimMax = append(f.trimMax, max)
 	return 1, nil
 }
 
@@ -217,10 +225,18 @@ func TestAsyncDelegates(t *testing.T) {
 	if _, err := a.DeleteBefore(context.Background(), time.Now()); err != nil {
 		t.Fatalf("清理应该直接透传: %v", err)
 	}
+	// Trim 也必须是同步的：调用方要拿返回值写「这轮删了几条」的日志，
+	// 异步化之后那个数字就没意义了。
+	if n, err := a.Trim(context.Background(), 100); err != nil || n != 1 {
+		t.Fatalf("条数清理应该直接透传，实际 n=%d err=%v", n, err)
+	}
 	if len(inner.deleted) != 1 || inner.deleted[0] != "c9" {
 		t.Fatalf("下架的 ID 没传到内层: %v", inner.deleted)
 	}
 	if len(inner.deleteFrom) != 1 {
 		t.Fatalf("清理没传到内层: %v", inner.deleteFrom)
+	}
+	if len(inner.trimMax) != 1 || inner.trimMax[0] != 100 {
+		t.Fatalf("条数上限没传到内层: %v", inner.trimMax)
 	}
 }

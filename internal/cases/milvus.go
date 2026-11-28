@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -358,6 +359,90 @@ func (m *Milvus) exists(ctx context.Context, filter string) (bool, error) {
 // DeleteBefore 实现 Store：清理早于 cutoff 的案例。
 func (m *Milvus) DeleteBefore(ctx context.Context, cutoff time.Time) (int64, error) {
 	return m.deleteByFilter(ctx, fmt.Sprintf("created_at < %d", cutoff.Unix()))
+}
+
+// trimScanLimit 是一次最多扫描多少条案例。Milvus 的 query 有默认上限，
+// 显式写出来比依赖默认值可靠；真堆到这个量级，说明该换存储而不是加内存。
+const trimScanLimit = 16384
+
+// trimBatchSize 是每批删除的条数。filter 里塞几万个 id 会超长，
+// 而且一批失败时小批次更容易重试成功。
+const trimBatchSize = 200
+
+// Trim 实现 Store：把总数压到 max 以内，删最旧的。
+//
+// 实现上的三个选择：
+//  1. 一次把 id + created_at 全查回来在本地排序，不用 order by——
+//     Milvus 的 query 对排序支持有限，按标量排全量再取最旧的反而更稳。
+//  2. 返回值用「提交删除的条数」，不用 deleteCount。后者是逻辑删除匹配到的
+//     行数，重复匹配同一批行照样返回数字（这个坑下架案例时已经踩过一次）。
+//  3. 先查再删，不做「超过就直接删」的估算——删多了没法恢复。
+func (m *Milvus) Trim(ctx context.Context, max int) (int64, error) {
+	if max <= 0 {
+		return 0, nil
+	}
+
+	payload := map[string]any{
+		"collectionName":   m.coll,
+		"filter":           `id != ""`,
+		"outputFields":     []string{"id", "created_at"},
+		"limit":            trimScanLimit,
+		"consistencyLevel": "Strong",
+	}
+	var rows []map[string]any
+	if err := m.post(ctx, "/v2/vectordb/entities/query", payload, &rows); err != nil {
+		return 0, fmt.Errorf("查询案例总量失败: %w", err)
+	}
+	if len(rows) <= max {
+		return 0, nil
+	}
+
+	type ref struct {
+		id string
+		at int64
+	}
+	refs := make([]ref, 0, len(rows))
+	for _, r := range rows {
+		id, _ := r["id"].(string)
+		if id == "" {
+			continue
+		}
+		at, _ := r["created_at"].(float64)
+		refs = append(refs, ref{id: id, at: int64(at)})
+	}
+	if len(refs) <= max {
+		return 0, nil
+	}
+
+	// 最旧的排前面：时间相同（同一秒写入的）按 id 兜底，保证顺序稳定，
+	// 否则每次清理删掉的是不同的行，排查时会以为数据在乱跳。
+	sort.Slice(refs, func(i, j int) bool {
+		if refs[i].at == refs[j].at {
+			return refs[i].id < refs[j].id
+		}
+		return refs[i].at < refs[j].at
+	})
+
+	var removed int64
+	drop := refs[:len(refs)-max]
+	for start := 0; start < len(drop); start += trimBatchSize {
+		end := min(start+trimBatchSize, len(drop))
+		batch := drop[start:end]
+
+		ids := make([]string, 0, len(batch))
+		for _, r := range batch {
+			// %q 而不是裸拼：id 可能含引号，直接拼会变成任意表达式
+			ids = append(ids, strconv.Quote(r.id))
+		}
+		if _, err := m.deleteByFilter(ctx, "id in ["+strings.Join(ids, ",")+"]"); err != nil {
+			// 已经删掉的批次不撤回，把已删条数一起报出去——
+			// 只返回 0 会让日志显示「清理成功但没删东西」，
+			// 而实际上库里已经少了一批，下次又按同样的判断再删一遍。
+			return removed, fmt.Errorf("清理旧案例失败（已删 %d 条）: %w", removed, err)
+		}
+		removed += int64(len(batch))
+	}
+	return removed, nil
 }
 
 // deleteByFilter 是删除的公共实现。

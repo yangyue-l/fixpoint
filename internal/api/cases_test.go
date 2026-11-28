@@ -31,6 +31,7 @@ func (f *fakeCaseStore) Delete(_ context.Context, id string) (int64, error) {
 	return f.count, f.err
 }
 func (f *fakeCaseStore) DeleteBefore(context.Context, time.Time) (int64, error) { return 0, nil }
+func (f *fakeCaseStore) Trim(context.Context, int) (int64, error)               { return 0, nil }
 func (f *fakeCaseStore) Mode() string                                           { return "fake" }
 func (f *fakeCaseStore) Close() error                                           { return nil }
 

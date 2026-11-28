@@ -111,9 +111,15 @@ func (r *Runner) pruneCases(ctx context.Context) {
 	}
 }
 
-// casePruneEnabled 判断是否需要清理：没启用案例库、或保留期配成 0（永不清理）时不做。
+// casePruneEnabled 判断是否需要清理：没启用案例库，或两个清理条件都没开时不做。
+//
+// 两个条件是「或」的关系：保留期管太老的，条数上限管太多的，
+// 只配其中一个也该生效。
 func (r *Runner) casePruneEnabled() bool {
-	return r.d.Cases != nil && r.d.Cfg.CasesEnabled() && r.d.Cfg.CaseRetentionDays > 0
+	if r.d.Cases == nil || !r.d.Cfg.CasesEnabled() {
+		return false
+	}
+	return r.d.Cfg.CaseRetentionDays > 0 || r.d.Cfg.CaseMaxCount > 0
 }
 
 // pruneCasesOnce 执行一次清理。
@@ -121,8 +127,20 @@ func (r *Runner) pruneCasesOnce(ctx context.Context) {
 	if !r.casePruneEnabled() {
 		return
 	}
-	// 用不会被取消的 context：清理进行到一半赶上进程退出，也应该把这一批删完，
-	// 否则下次启动会从头再来一遍（虽然幂等，但白跑一次全表删除）
+	// 两件事都要做，且互不阻塞：按时间清理失败不该让按条数清理也跳过，
+	// 反过来也一样——它们治的是两种不同的膨胀。
+	r.pruneByAge(ctx)
+	r.pruneByCount(ctx)
+}
+
+// pruneByAge 清掉早于保留期的案例。
+//
+// 用不会被取消的 context：清理进行到一半赶上进程退出，也应该把这一批删完，
+// 否则下次启动会从头再来一遍（虽然幂等，但白跑一次全表删除）
+func (r *Runner) pruneByAge(ctx context.Context) {
+	if r.d.Cfg.CaseRetentionDays <= 0 {
+		return
+	}
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 
@@ -135,6 +153,29 @@ func (r *Runner) pruneCasesOnce(ctx context.Context) {
 	if n > 0 {
 		log.Printf("[%s] 已清理 %d 条过期案例（早于 %s，保留 %d 天）",
 			r.d.Cfg.InstanceID, n, cutoff.Format("2006-01-02"), r.d.Cfg.CaseRetentionDays)
+	}
+}
+
+// pruneByCount 把案例总数压到上限以内，删最旧的。
+//
+// 为什么保留期不够：一个每天跑几十次的实例，90 天内轻松堆到几万条，
+// 没有一条「过期」。而召回是 topK 取最近的几条，池子变大只会让相似度
+// 分布更杂，命中率不会因此提高。
+func (r *Runner) pruneByCount(ctx context.Context) {
+	max := r.d.Cfg.CaseMaxCount
+	if max <= 0 {
+		return
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+
+	n, err := r.d.Cases.Trim(cctx, max)
+	if err != nil {
+		log.Printf("[%s] 清理超额案例失败（下个周期再试）: %v", r.d.Cfg.InstanceID, err)
+		return
+	}
+	if n > 0 {
+		log.Printf("[%s] 已清理 %d 条最旧的案例（总条数上限 %d）", r.d.Cfg.InstanceID, n, max)
 	}
 }
 
@@ -266,6 +307,15 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 	task.ElapsedMS = rep.Elapsed.Milliseconds()
 	task.Summary = rep.Summary
 	task.Diff = rep.Diff
+	// 验收强度与成本一并落库：只存「成功/失败」，事后就没法区分
+	// 「跑了两百条断言才通过」和「仓库压根没测试、编译过就算过」。
+	task.TestsRun = rep.Verify.TestsRun
+	task.ChangedFiles = rep.Change.Files
+	task.ChangedLines = rep.Change.Lines()
+	task.PromptTokens = rep.PromptTokens
+	task.CompletionTokens = rep.CompletionTokens
+	task.TotalTokens = rep.TotalTokens
+	task.CostMicros = rep.CostMicros
 	if rep.OK {
 		task.Status = store.StatusSucceeded
 	} else {
@@ -280,6 +330,11 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 		slog.String("status", string(task.Status)),
 		slog.String("stage", task.Stage),
 		slog.Int("steps", task.Steps),
+		slog.Int("tests_run", task.TestsRun),
+		slog.Int("changed_files", task.ChangedFiles),
+		slog.Int("changed_lines", task.ChangedLines),
+		slog.Int("total_tokens", task.TotalTokens),
+		slog.Int64("cost_micros", task.CostMicros),
 		slog.Int64("duration_ms", time.Since(start).Milliseconds()),
 	)
 	r.mx.tasks.Inc("status", string(task.Status))

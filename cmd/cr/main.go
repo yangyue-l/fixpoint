@@ -26,7 +26,11 @@ func main() {
 	}
 
 	config.LoadDotEnv(".env") // 本地凭据只放 .env，不入库
-	cfg := config.Load()
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "错误：加载配置失败: %v\n", err)
+		os.Exit(2)
+	}
 	if err := cfg.Validate(); err != nil {
 		fmt.Fprintln(os.Stderr, "错误：未设置 OPENAI_API_KEY")
 		os.Exit(2)
@@ -93,6 +97,7 @@ func runFix(ctx context.Context, fixer *runner.Fixer, args []string) int {
 		fmt.Printf("状态：未通过（卡在 %s 阶段）\n", rep.Verify.Stage)
 	}
 	fmt.Printf("轮次：%d    耗时：%s\n", rep.Steps, rep.Elapsed.Round(100e6))
+	printQuality(rep)
 
 	if rep.Summary != "" {
 		fmt.Println("\n── 模型说明 ─────────────────────────")
@@ -134,6 +139,36 @@ func runVerify(ctx context.Context, fixer *runner.Fixer, args []string) int {
 	}
 	fmt.Printf("未通过：卡在 %s（%s）\n%s\n", res.Stage, res.Elapsed.Round(100e6), res.Output)
 	return 1
+}
+
+// printQuality 打印「这次通过有多硬、花了多少钱」。
+//
+// 单说「修复成功」是不够的：一个零测试的仓库编译过就算成功，
+// 那和跑完几十条断言的修复不是一个东西。把用例数、改动规模和用量
+// 一起摆出来，才算是把结论交代清楚。
+func printQuality(rep *agent.Report) {
+	tests := fmt.Sprintf("%d 个用例通过", rep.Verify.TestsRun)
+	if rep.Verify.TestsRun == 0 {
+		tests = "无测试用例（仅编译级通过）"
+	}
+	fmt.Printf("验证：%s    改动：%d 文件 / %d 行\n", tests, rep.Change.Files, rep.Change.Lines())
+	if rep.TotalTokens > 0 {
+		fmt.Printf("用量：%d tokens（输入 %d / 输出 %d）", rep.TotalTokens, rep.PromptTokens, rep.CompletionTokens)
+		if rep.CostMicros > 0 {
+			fmt.Printf("    成本：%s 元", formatCost(rep.CostMicros))
+		}
+		fmt.Println()
+	}
+	if !rep.OK && rep.Verify.Stage != "" {
+		fmt.Printf("判据：%s\n", rep.Verify.Stage)
+	}
+}
+
+// formatCost 把微元折成元，保留四位小数。
+//
+// 存整数是为了能聚合，展示时必须还原成元——「6000 微元」没人看得懂。
+func formatCost(micros int64) string {
+	return fmt.Sprintf("%.4f", float64(micros)/1e6)
 }
 
 // progress 把执行过程打到 stderr。

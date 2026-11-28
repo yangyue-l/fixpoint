@@ -308,3 +308,83 @@ func TestMilvusDeleteBefore(t *testing.T) {
 		t.Fatal("过期案例没有被清理")
 	}
 }
+
+// TestMilvusTrim 覆盖条数上限：超出时删最旧的，最新的必须留下。
+//
+// 断言重点是「删对了对象」而不是「删够了数量」：删错方向的后果是
+// 悄悄把最有参考价值的新案例清掉，而日志上看起来一切正常。
+func TestMilvusTrim(t *testing.T) {
+	m := newTestMilvus(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	base := time.Now().Unix()
+	ids := make([]string, 0, 6)
+	for i := 0; i < 6; i++ {
+		id := "itest-trim-" + strconv.Itoa(i) + "-" + time.Now().Format("150405.000000")
+		ids = append(ids, id)
+		if err := m.Add(ctx, Case{
+			ID:        id,
+			Repo:      "D:/x",
+			Problem:   "第 " + strconv.Itoa(i) + " 个问题",
+			Summary:   "结论",
+			CreatedAt: base + int64(i),
+		}); err != nil {
+			t.Fatalf("写入第 %d 条失败: %v", i, err)
+		}
+	}
+
+	n, err := m.Trim(ctx, 2)
+	if err != nil {
+		t.Fatalf("清理失败: %v", err)
+	}
+	if n != 4 {
+		t.Fatalf("6 条压到 2 条应删 4 条，实际 %d", n)
+	}
+
+	// 留下的应该是最新的两条。用 query 直接看集合里还剩哪些 id，
+	// 不走召回——召回有相似度排序，不适合做集合成员断言。
+	remain := queryIDs(t, m, ctx)
+	for _, id := range ids[:4] {
+		if remain[id] {
+			t.Fatalf("最旧的案例 %s 应该被删掉", id)
+		}
+	}
+	for _, id := range ids[4:] {
+		if !remain[id] {
+			t.Fatalf("最新的案例 %s 不该被删", id)
+		}
+	}
+
+	// 上限比实际条数大时不该删东西
+	if n, err := m.Trim(ctx, 100); err != nil || n != 0 {
+		t.Fatalf("未超上限时不该删除，实际 n=%d err=%v", n, err)
+	}
+	// 0 表示不限，同样不该动
+	if n, err := m.Trim(ctx, 0); err != nil || n != 0 {
+		t.Fatalf("上限为 0 时不该删除，实际 n=%d err=%v", n, err)
+	}
+}
+
+// queryIDs 返回集合里剩下的 id 集合，供清理类测试断言。
+func queryIDs(t *testing.T, m *Milvus, ctx context.Context) map[string]bool {
+	t.Helper()
+	payload := map[string]any{
+		"collectionName":   m.coll,
+		"filter":           `id != ""`,
+		"outputFields":     []string{"id"},
+		"limit":            100,
+		"consistencyLevel": "Strong",
+	}
+	var rows []map[string]any
+	if err := m.post(ctx, "/v2/vectordb/entities/query", payload, &rows); err != nil {
+		t.Fatalf("查询集合内容失败: %v", err)
+	}
+	out := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		if id, ok := r["id"].(string); ok {
+			out[id] = true
+		}
+	}
+	return out
+}

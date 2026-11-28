@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"fmt"
+	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -56,6 +58,16 @@ type Report struct {
 	Diff    string        `json:"diff"`
 	Verify  verify.Result `json:"verify"`
 	Elapsed time.Duration `json:"-"`
+
+	// Change 是补丁规模，同时充当「可信度」证据：
+	// 改动越大，这个「通过」越可能只是碰巧没被现有用例覆盖到。
+	Change workspace.ChangeStat `json:"change"`
+
+	// 用量与成本。某些 OpenAI 兼容网关不回 usage，此时三项都是 0（表示未知）。
+	PromptTokens     int   `json:"prompt_tokens"`
+	CompletionTokens int   `json:"completion_tokens"`
+	TotalTokens      int   `json:"total_tokens"`
+	CostMicros       int64 `json:"cost_micros"`
 }
 
 // Engine 持有模型配置，每次任务现场组装 agent。
@@ -97,14 +109,21 @@ func (e *Engine) Fix(ctx context.Context, repoRoot, problem string, opts Options
 		maxIter = e.cfg.MaxIterations
 	}
 
-	ag, err := e.buildAgent(ctx, ws.Dir(), maxIter, opts.AllowTestEdit)
+	// 预算烧完时要能叫停 agent：ADK 的迭代器只认 context，
+	// 光 break 出循环会让它背后的 goroutine 一直挂着等消息。
+	runCtx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
+
+	ag, err := e.buildAgent(runCtx, ws.Dir(), maxIter, opts.AllowTestEdit)
 	if err != nil {
 		return nil, err
 	}
-	runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: ag})
+	runner := adk.NewRunner(runCtx, adk.RunnerConfig{Agent: ag})
 
 	steps := 0
 	var summary strings.Builder
+	var promptTokens, completionTokens int
+	budgetHit := false
 
 	emit := func(ev Event) {
 		if opts.OnEvent == nil {
@@ -115,7 +134,8 @@ func (e *Engine) Fix(ctx context.Context, repoRoot, problem string, opts Options
 		opts.OnEvent(ev)
 	}
 
-	iter := runner.Query(ctx, buildUserPrompt(problem, opts.Hints))
+	iter := runner.Query(runCtx, buildUserPrompt(problem, opts.Hints))
+loop:
 	for {
 		ev, ok := iter.Next()
 		if !ok {
@@ -135,6 +155,10 @@ func (e *Engine) Fix(ctx context.Context, repoRoot, problem string, opts Options
 		switch mv.Role {
 		case schema.Assistant:
 			steps++
+			if u := usageOf(msg); u != nil {
+				promptTokens += u.PromptTokens
+				completionTokens += u.CompletionTokens
+			}
 			if len(msg.ToolCalls) > 0 {
 				for _, tc := range msg.ToolCalls {
 					emit(Event{Kind: "tool_call", Tool: tc.Function.Name, Content: clip(tc.Function.Arguments, 600)})
@@ -146,6 +170,13 @@ func (e *Engine) Fix(ctx context.Context, repoRoot, problem string, opts Options
 				summary.Reset()
 				summary.WriteString(text)
 			}
+			// 预算检查放在每轮末尾：刚花掉一笔，才知道还能不能继续。
+			// 用 >= 而不是 >：等于上限时再跑一轮必然超支。
+			if e.cfg.TokenBudget > 0 && promptTokens+completionTokens >= e.cfg.TokenBudget {
+				budgetHit = true
+				stopRun()
+				break loop
+			}
 		case schema.Tool:
 			emit(Event{Kind: "tool_result", Tool: mv.ToolName, Content: clip(msg.Content, 800)})
 		}
@@ -154,19 +185,92 @@ func (e *Engine) Fix(ctx context.Context, repoRoot, problem string, opts Options
 	// 最终判定权在这里，不在模型手里
 	judgeCtx := context.WithoutCancel(ctx)
 	res := verify.Run(judgeCtx, ws.Dir(), e.cfg.VerifyTimeout)
+
+	// 改动规模：既是报告内容，也是「这次通过可不可信」的判据。
+	// 统计失败不判死任务——它只影响守卫能否生效，不该让一次真的修好的结果作废。
+	st, statErr := ws.Stat(judgeCtx)
+	if statErr != nil {
+		log.Printf("统计改动规模失败（范围守卫本次不生效）: %v", statErr)
+	}
+
 	diff, diffErr := ws.Diff(judgeCtx)
 	if diffErr != nil {
 		diff = fmt.Sprintf("(获取 diff 失败: %v)", diffErr)
 	}
 
+	totalTokens := promptTokens + completionTokens
+	res = e.judge(res, st, budgetHit, totalTokens)
+
 	return &Report{
-		OK:      res.OK,
-		Steps:   steps,
-		Summary: strings.TrimSpace(summary.String()),
-		Diff:    diff,
-		Verify:  res,
-		Elapsed: time.Since(start),
+		OK:               res.OK,
+		Steps:            steps,
+		Summary:          strings.TrimSpace(summary.String()),
+		Diff:             diff,
+		Verify:           res,
+		Elapsed:          time.Since(start),
+		Change:           st,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		TotalTokens:      totalTokens,
+		CostMicros:       e.costMicros(promptTokens, completionTokens),
 	}, nil
+}
+
+// judge 在验证结果之上再叠一层「这个结果可信吗」。
+//
+// go test 全绿只证明「现有用例没被破坏」，证明不了「bug 真修好了」。
+// 三种情况必须单独标出来，否则它们会混进成功率里冒充成功：
+//   - 预算烧完了，任务其实没跑完；
+//   - 仓库一个测试都没有，验证强度只有编译级；
+//   - 补丁大到没人能 review，多半是没定位到病根、在到处试。
+//
+// 顺序有意为之：先看「跑没跑完」，再看「验证硬不硬」，最后看「改动合不合理」——
+// 前面一条成立时，后面两条都没有意义。
+func (e *Engine) judge(res verify.Result, st workspace.ChangeStat, budget bool, tokens int) verify.Result {
+	switch {
+	case budget:
+		return verdict(res, "budget", fmt.Sprintf(
+			"token 预算已用尽（已用 %d，上限 %d），本次修复未完成", tokens, e.cfg.TokenBudget))
+	case !res.OK:
+		return res
+	case e.cfg.RequireTests && res.TestsRun == 0:
+		return verdict(res, "notests",
+			"仓库没有可执行的测试用例，无法确认修复有效（已开启 REQUIRE_TESTS）")
+	case e.cfg.MaxChangedFiles > 0 && st.Files > e.cfg.MaxChangedFiles:
+		return verdict(res, "scope", fmt.Sprintf(
+			"改动涉及 %d 个文件，超过上限 %d，视为定位不准", st.Files, e.cfg.MaxChangedFiles))
+	case e.cfg.MaxChangedLines > 0 && st.Lines() > e.cfg.MaxChangedLines:
+		return verdict(res, "scope", fmt.Sprintf(
+			"改动 %d 行，超过上限 %d，视为定位不准", st.Lines(), e.cfg.MaxChangedLines))
+	}
+	return res
+}
+
+// verdict 把一次「验证通过」改判为「判据不满足」，并保留用例数等现场信息——
+// 后面看统计的人需要知道它当时到底跑了几条断言。
+func verdict(orig verify.Result, stage, msg string) verify.Result {
+	orig.OK = false
+	orig.Stage = stage
+	orig.Output = msg
+	return orig
+}
+
+// usageOf 取出模型响应的用量。网关不回 usage 时返回 nil。
+func usageOf(msg *schema.Message) *schema.TokenUsage {
+	if msg.ResponseMeta == nil {
+		return nil
+	}
+	return msg.ResponseMeta.Usage
+}
+
+// costMicros 把用量折算成「微元」（1 元 = 1,000,000 微元）。
+//
+// 单价按「元 / 百万 token」报，乘上 token 数正好就是微元，不用再除。
+// 存整数是为了能进 MySQL 做 SUM / AVG：浮点数累加几十万次会飘，
+// 而「这个月修复花了多少钱」这种问题必须能一眼答上来。
+func (e *Engine) costMicros(prompt, completion int) int64 {
+	v := float64(prompt)*e.cfg.PriceInputPerM + float64(completion)*e.cfg.PriceOutputPerM
+	return int64(math.Round(v))
 }
 
 // VerifyRepo 只做验证，不修改任何文件，因此直接在原仓库执行，不建 worktree。

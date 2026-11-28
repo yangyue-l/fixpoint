@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -63,6 +64,21 @@ func (w *Workspace) Dir() string { return w.dir }
 // RepoRoot 返回用户原始仓库路径。
 func (w *Workspace) RepoRoot() string { return w.repoRoot }
 
+// ChangeStat 是一次改动的规模。
+//
+// 它存在的意义不是「看起来更详细」，而是给补丁一个可信度判据：
+// 真正定位到问题的修复通常只有几十行；一个改了几百行、动了十几个文件的补丁，
+// 多半是模型没找到病根、在到处试——这种补丁即便测试通过了也不该等同于可信修复。
+type ChangeStat struct {
+	Files   int `json:"files"`
+	Added   int `json:"added"`
+	Deleted int `json:"deleted"`
+	Binary  int `json:"binary"`
+}
+
+// Lines 返回增删行数之和。
+func (s ChangeStat) Lines() int { return s.Added + s.Deleted }
+
 // Diff 返回相对 HEAD 的完整改动，包含 agent 新建的文件。
 //
 // 两个细节：
@@ -70,21 +86,9 @@ func (w *Workspace) RepoRoot() string { return w.repoRoot }
 //  2. 二进制产物（.exe / .test / 编译缓存）单独排除——把它们塞进 patch
 //     会让 diff 变成一堆 "Binary files differ"，人根本没法 review。
 func (w *Workspace) Diff(ctx context.Context) (string, error) {
-	if _, err := git(ctx, w.dir, "add", "-A"); err != nil {
-		return "", err
-	}
-
-	numstat, err := git(ctx, w.dir, "diff", "--cached", "--numstat", "HEAD")
+	_, binaries, err := w.numstat(ctx)
 	if err != nil {
 		return "", err
-	}
-	var binaries []string
-	for _, line := range strings.Split(numstat, "\n") {
-		f := strings.SplitN(line, "\t", 3)
-		// 二进制文件在 numstat 里增删行数都显示为 "-"
-		if len(f) == 3 && f[0] == "-" && f[1] == "-" {
-			binaries = append(binaries, f[2])
-		}
 	}
 
 	args := []string{"diff", "--cached", "--no-color", "HEAD"}
@@ -99,6 +103,56 @@ func (w *Workspace) Diff(ctx context.Context) (string, error) {
 		out += "\n（以下二进制产物未纳入 diff：" + strings.Join(binaries, ", ") + "）\n"
 	}
 	return out, nil
+}
+
+// Stat 返回改动规模，供范围守卫使用。
+func (w *Workspace) Stat(ctx context.Context) (ChangeStat, error) {
+	st, _, err := w.numstat(ctx)
+	return st, err
+}
+
+// numstat 读出改动规模，同时返回二进制文件列表（diff 需要排除它们）。
+func (w *Workspace) numstat(ctx context.Context) (ChangeStat, []string, error) {
+	if _, err := git(ctx, w.dir, "add", "-A"); err != nil {
+		return ChangeStat{}, nil, err
+	}
+
+	out, err := git(ctx, w.dir, "diff", "--cached", "--numstat", "HEAD")
+	if err != nil {
+		return ChangeStat{}, nil, err
+	}
+
+	var st ChangeStat
+	var binaries []string
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.SplitN(line, "\t", 3)
+		if len(f) != 3 {
+			continue
+		}
+		// 二进制文件在 numstat 里增删行数都显示为 "-"，没有行数可加。
+		// 它们不计入 Files：一次 `go build ./...` 就会在工作区留下可执行文件，
+		// 那是验证的副产品，不是业务改动——把它算进「改了几个文件」，
+		// 范围守卫就成了随机数，还刚好把一次两行的正确修复算成两次文件改动。
+		if f[0] == "-" && f[1] == "-" {
+			st.Binary++
+			binaries = append(binaries, f[2])
+			continue
+		}
+		st.Files++
+		st.Added += atoi(f[0])
+		st.Deleted += atoi(f[1])
+	}
+	return st, binaries, nil
+}
+
+// atoi 忽略解析错误：git numstat 的这两列只可能是数字或 "-"，解析不了按 0 算，
+// 统计数字略有偏差远好过让整个 diff 失败。
+func atoi(s string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // Close 清理 worktree。即使 git 命令失败也要确保目录被删掉，不留垃圾。

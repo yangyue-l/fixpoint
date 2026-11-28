@@ -121,7 +121,7 @@ func (m *Memory) Stats(_ context.Context) (*Stats, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	st := &Stats{}
-	var sumSteps, sumElapsed int64
+	var sumSteps, sumElapsed, sumTokens int64
 	for _, t := range m.tasks {
 		switch t.Status {
 		case StatusSucceeded:
@@ -134,6 +134,8 @@ func (m *Memory) Stats(_ context.Context) (*Stats, error) {
 		if t.Status == StatusSucceeded || t.Status == StatusFailed {
 			sumSteps += int64(t.Steps)
 			sumElapsed += t.ElapsedMS
+			sumTokens += int64(t.TotalTokens)
+			st.TotalCostMicros += t.CostMicros
 		}
 		if t.Status == StatusPending || t.Status == StatusRunning {
 			st.Inflight++
@@ -143,6 +145,7 @@ func (m *Memory) Stats(_ context.Context) (*Stats, error) {
 		st.SuccessRate = float64(st.Succeeded) / float64(st.Total)
 		st.AvgSteps = float64(sumSteps) / float64(st.Total)
 		st.AvgElapsedM = float64(sumElapsed) / float64(st.Total)
+		st.AvgTokens = float64(sumTokens) / float64(st.Total)
 	}
 	return st, nil
 }

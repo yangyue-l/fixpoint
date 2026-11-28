@@ -102,6 +102,14 @@ func (a *Async) DeleteBefore(ctx context.Context, cutoff time.Time) (int64, erro
 	return a.inner.DeleteBefore(ctx, cutoff)
 }
 
+// Trim 实现 Store：透传。
+//
+// 和 Add 不同，这里不能异步——它是运维动作，调用方要拿返回值写日志
+// （「这轮删了几条」），异步化之后那个数字就没有意义了。
+func (a *Async) Trim(ctx context.Context, max int) (int64, error) {
+	return a.inner.Trim(ctx, max)
+}
+
 // Mode 实现 Store。带上 +async，/healthz 一眼能看出写入是不是排队的。
 func (a *Async) Mode() string { return a.inner.Mode() + "+async" }
 

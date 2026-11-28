@@ -22,6 +22,10 @@ type fakeCases struct {
 	deleteBefore []time.Time
 	deleteCount  int64
 	deleteErr    error
+
+	trimCalls []int
+	trimCount int64
+	trimErr   error
 }
 
 func (f *fakeCases) Add(_ context.Context, c cases.Case) error {
@@ -41,6 +45,11 @@ func (f *fakeCases) Delete(_ context.Context, id string) (int64, error) {
 func (f *fakeCases) DeleteBefore(_ context.Context, cutoff time.Time) (int64, error) {
 	f.deleteBefore = append(f.deleteBefore, cutoff)
 	return f.deleteCount, f.deleteErr
+}
+
+func (f *fakeCases) Trim(_ context.Context, max int) (int64, error) {
+	f.trimCalls = append(f.trimCalls, max)
+	return f.trimCount, f.trimErr
 }
 
 func (f *fakeCases) Mode() string { return "fake" }
@@ -158,6 +167,66 @@ func TestPruneCasesOnce(t *testing.T) {
 	want := time.Now().AddDate(0, 0, -90)
 	if diff := fc.deleteBefore[0].Sub(want); diff > time.Minute || diff < -time.Minute {
 		t.Fatalf("截止时间算错了: 实际 %s，期望约 %s", fc.deleteBefore[0], want)
+	}
+}
+
+// TestPruneByCount 确认「条数上限」单独配也能生效。
+//
+// 这是保留期之外的另一半：案例没过期，但已经太多了。只配条数上限时
+// 不该去调按时间的清理——保留期为 0 的语义就是「不按时间删」。
+func TestPruneByCount(t *testing.T) {
+	fc := &fakeCases{trimCount: 5}
+	r := New(Deps{Cases: fc, Cfg: config.Config{
+		InstanceID:   "test",
+		MilvusAddr:   "127.0.0.1:19530",
+		CaseMaxCount: 100,
+	}})
+
+	r.pruneCasesOnce(context.Background())
+
+	if len(fc.trimCalls) != 1 || fc.trimCalls[0] != 100 {
+		t.Fatalf("应按上限 100 清理一次，实际 %v", fc.trimCalls)
+	}
+	if len(fc.deleteBefore) != 0 {
+		t.Fatalf("保留期为 0 时不该按时间清理，实际 %d 次", len(fc.deleteBefore))
+	}
+}
+
+// TestPruneByAgeAndCount 确认两个维度同时配时都执行。
+func TestPruneByAgeAndCount(t *testing.T) {
+	fc := &fakeCases{deleteCount: 2, trimCount: 3}
+	r := New(Deps{Cases: fc, Cfg: config.Config{
+		InstanceID:        "test",
+		MilvusAddr:        "127.0.0.1:19530",
+		CaseRetentionDays: 90,
+		CaseMaxCount:      5000,
+	}})
+
+	r.pruneCasesOnce(context.Background())
+
+	if len(fc.deleteBefore) != 1 || len(fc.trimCalls) != 1 {
+		t.Fatalf("两个维度都该清理一次，实际 age=%d count=%d",
+			len(fc.deleteBefore), len(fc.trimCalls))
+	}
+}
+
+// TestPruneCountErrorDoesNotBlockAge 确认一个维度失败不影响另一个。
+//
+// 两者治的是不同的膨胀：因为「太多」删不掉，就连「太老」也不清了，
+// 只会让库继续长。
+func TestPruneCountErrorDoesNotBlockAge(t *testing.T) {
+	fc := &fakeCases{deleteCount: 1, trimErr: errors.New("milvus down")}
+	r := New(Deps{Cases: fc, Cfg: config.Config{
+		InstanceID:        "test",
+		MilvusAddr:        "127.0.0.1:19530",
+		CaseRetentionDays: 30,
+		CaseMaxCount:      100,
+	}})
+
+	r.pruneCasesOnce(context.Background())
+
+	if len(fc.deleteBefore) != 1 {
+		t.Fatal("按条数清理失败不该让按时间清理也跳过")
 	}
 }
 

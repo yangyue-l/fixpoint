@@ -58,6 +58,21 @@ type Task struct {
 	Caller    string    `json:"caller" gorm:"column:api_key;size:64"`
 	CreatedAt time.Time `json:"created_at" gorm:"column:created_at;autoCreateTime"`
 	UpdatedAt time.Time `json:"updated_at" gorm:"column:updated_at;autoUpdateTime"`
+
+	// —— 验收强度与成本 ——
+	//
+	// 这三组数字回答的都是「这次成功有多可信、花了多少钱」，
+	// 光看一个 succeeded 是看不出来的：
+	//   TestsRun = 0  说明仓库没有测试，通过只是编译级；
+	//   ChangedLines   过大说明模型在乱试；
+	//   CostMicros     是这次修复的真实代价。
+	TestsRun         int   `json:"tests_run" gorm:"column:tests_run"`
+	ChangedFiles     int   `json:"changed_files" gorm:"column:changed_files"`
+	ChangedLines     int   `json:"changed_lines" gorm:"column:changed_lines"`
+	PromptTokens     int   `json:"prompt_tokens" gorm:"column:prompt_tokens"`
+	CompletionTokens int   `json:"completion_tokens" gorm:"column:completion_tokens"`
+	TotalTokens      int   `json:"total_tokens" gorm:"column:total_tokens"`
+	CostMicros       int64 `json:"cost_micros" gorm:"column:cost_micros"`
 }
 
 // KindOrFix 返回任务类型，空值按 fix 处理。
@@ -92,6 +107,10 @@ type Stats struct {
 	// 单独给一个字段而不是让调用方自己减：多实例下「有多少活在跑」是最常被问的数字，
 	// 而 Total 只统计已结束的任务，减不出来。
 	Inflight int64 `json:"inflight"`
+	// AvgTokens 与 TotalCostMicros 回答「一次修复要花多少」。
+	// 只看成功率会被「便宜但经常失败」的配置骗过去，成本必须一起看。
+	AvgTokens       float64 `json:"avg_tokens"`
+	TotalCostMicros int64   `json:"total_cost_micros"`
 }
 
 // Store 是存储层的唯一契约。

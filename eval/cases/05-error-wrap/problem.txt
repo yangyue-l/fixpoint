@@ -1,0 +1,8 @@
+上层用 errors.Is(err, ErrNotFound) 判断记录不存在，但它永远是 false，于是本该走 404 的请求全变成了 500。
+
+跑 go test ./... 会看到：
+
+--- FAIL: TestLoadWrapsNotFound
+    repo_test.go:10: 应当能用 errors.Is 判断为 ErrNotFound，实际 加载记录 0 失败: not found
+
+错误信息里确实能看到 not found，但判断就是匹配不上。

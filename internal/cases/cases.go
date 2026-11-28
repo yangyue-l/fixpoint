@@ -51,6 +51,14 @@ type Store interface {
 	Delete(ctx context.Context, id string) (int64, error)
 	// DeleteBefore 清理早于 cutoff 的案例，返回实际删掉的条数。
 	DeleteBefore(ctx context.Context, cutoff time.Time) (int64, error)
+	// Trim 把案例总数压到 max 条以内，删掉最旧的那些，返回删掉的条数。
+	//
+	// 保留期管的是「太老的」，管不了「太多的」：一个高频使用的实例，
+	// 三个月内的案例就能堆到几万条，而它们全都还「没过期」。
+	// 后果不是存储贵，是召回变慢、噪声变多——每次开工都要在一堆
+	// 陈年案例里挑三条，挑中的概率并不会因为池子变大而提高。
+	// max <= 0 表示不限。
+	Trim(ctx context.Context, max int) (int64, error)
 	// Mode 返回实现名，用于启动日志与 /healthz。
 	Mode() string
 	// Close 释放底层资源。
@@ -91,6 +99,9 @@ func (Noop) Delete(context.Context, string) (int64, error) { return 0, nil }
 
 // DeleteBefore 实现 Store。
 func (Noop) DeleteBefore(context.Context, time.Time) (int64, error) { return 0, nil }
+
+// Trim 实现 Store。
+func (Noop) Trim(context.Context, int) (int64, error) { return 0, nil }
 
 // Mode 实现 Store。
 func (Noop) Mode() string { return "off" }

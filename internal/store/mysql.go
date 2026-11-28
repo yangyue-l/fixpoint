@@ -90,7 +90,10 @@ func (m *MySQL) CreateTask(ctx context.Context, t *Task) error {
 // 那样就永远清不掉 error / diff（任务从失败重跑成功时必须能清空）。
 func (m *MySQL) UpdateTask(ctx context.Context, t *Task) error {
 	res := m.db.WithContext(ctx).Model(t).
-		Select("status", "stage", "ok", "steps", "elapsed_ms", "model", "summary", "diff", "error", "updated_at").
+		Select("status", "stage", "ok", "steps", "elapsed_ms", "model", "summary", "diff", "error",
+			"updated_at",
+			"tests_run", "changed_files", "changed_lines",
+			"prompt_tokens", "completion_tokens", "total_tokens", "cost_micros").
 		Updates(t)
 	if res.Error != nil {
 		return fmt.Errorf("更新任务失败: %w", res.Error)
@@ -171,12 +174,16 @@ func (m *MySQL) Stats(ctx context.Context) (*Stats, error) {
 		Succeeded  int64
 		AvgSteps   float64 `gorm:"column:avg_steps"`
 		AvgElapsed float64 `gorm:"column:avg_elapsed_ms"`
+		AvgTokens  float64 `gorm:"column:avg_tokens"`
+		TotalCost  int64   `gorm:"column:total_cost_micros"`
 	}
 	err := m.db.WithContext(ctx).Model(&Task{}).
 		Select(`COUNT(*) AS total,
 		        COALESCE(SUM(ok), 0) AS succeeded,
 		        COALESCE(AVG(steps), 0) AS avg_steps,
-		        COALESCE(AVG(elapsed_ms), 0) AS avg_elapsed_ms`).
+		        COALESCE(AVG(elapsed_ms), 0) AS avg_elapsed_ms,
+		        COALESCE(AVG(total_tokens), 0) AS avg_tokens,
+		        COALESCE(SUM(cost_micros), 0) AS total_cost_micros`).
 		Where("status IN ?", []string{string(StatusSucceeded), string(StatusFailed)}).
 		Scan(&row).Error
 	if err != nil {
@@ -184,11 +191,13 @@ func (m *MySQL) Stats(ctx context.Context) (*Stats, error) {
 	}
 
 	st := &Stats{
-		Total:       row.Total,
-		Succeeded:   row.Succeeded,
-		Failed:      row.Total - row.Succeeded,
-		AvgSteps:    row.AvgSteps,
-		AvgElapsedM: row.AvgElapsed,
+		Total:           row.Total,
+		Succeeded:       row.Succeeded,
+		Failed:          row.Total - row.Succeeded,
+		AvgSteps:        row.AvgSteps,
+		AvgElapsedM:     row.AvgElapsed,
+		AvgTokens:       row.AvgTokens,
+		TotalCostMicros: row.TotalCost,
 	}
 	if st.Total > 0 {
 		st.SuccessRate = float64(st.Succeeded) / float64(st.Total)
