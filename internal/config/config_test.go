@@ -96,10 +96,16 @@ func TestLoadDefaults(t *testing.T) {
 	for _, k := range []string{
 		"MAX_WORKERS", "AGENT_MAX_ITERATIONS", "REPO_LOCK_TTL_SEC",
 		"CASE_TOP_K", "CASE_RETENTION_DAYS", "EMBEDDER", "REDIS_PREFIX",
+		"CONFIG_FILE",
 	} {
 		t.Setenv(k, "") // 清空即走默认值
 	}
-	cfg := Load()
+	// 测试的当前目录是 internal/config，这里没有 config.yaml，
+	// 所以走的是「默认查找没找到 → 用内置默认值」这条路径
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("没有配置文件时不该报错: %v", err)
+	}
 
 	if cfg.MaxWorkers != 2 {
 		t.Errorf("MAX_WORKERS 默认应为 2，实际 %d", cfg.MaxWorkers)

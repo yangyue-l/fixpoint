@@ -25,7 +25,10 @@ import (
 
 func main() {
 	envPath := config.LoadDotEnv(".env")
-	cfg := config.Load()
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("加载配置失败: %v", err)
+	}
 	// 日志在读完配置后再装配：级别与格式来自配置
 	logging.Setup(cfg.LogLevel, cfg.LogFormat)
 	if envPath != "" {

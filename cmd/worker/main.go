@@ -30,7 +30,10 @@ import (
 
 func main() {
 	envPath := config.LoadDotEnv(".env")
-	cfg := config.Load()
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("加载配置失败: %v", err)
+	}
 	cfg.Worker = true // worker 二进制的唯一职责就是消费
 	logging.Setup(cfg.LogLevel, cfg.LogFormat)
 	if envPath != "" {

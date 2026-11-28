@@ -23,7 +23,10 @@ func main() {
 	log.SetFlags(0)
 
 	config.LoadDotEnv(".env") // 本地凭据只放 .env，不入库；日志走 stderr，不污染协议
-	cfg := config.Load()
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("[codebug] 加载配置失败: %v", err)
+	}
 	if err := cfg.Validate(); err != nil {
 		log.Fatal("[codebug] 未设置 OPENAI_API_KEY，无法调用模型")
 	}

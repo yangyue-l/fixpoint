@@ -1,7 +1,12 @@
 # 凭据与本地环境，绝不入库
 .env
-.env.local
+.env.*
+# 模板必须入库，同事 clone 下来才知道要配什么
+!.env.example
 *.local.env
+
+# 配置文件的本地覆盖（config.yaml 本身要提交）
+config.local.yaml
 
 # 构建产物
 bin/
@@ -12,5 +17,13 @@ bin/
 # 本地运行日志
 logs/
 
+# 评估明细（每次跑都不一样，入库只会让 diff 噪音变大）
+eval/*.json
+
 # 本地临时目录（worktree 检出点）
 .codebug-worktrees/
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store

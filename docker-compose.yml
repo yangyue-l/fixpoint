@@ -14,6 +14,9 @@ services:
     image: redis:7-alpine
     container_name: codebug-redis
     ports:
+      # 默认端口。和 MySQL 同一个坑：WSL 的转发若占了 127.0.0.1:6379，
+      # 连过去的是那个需要密码的 Redis，报 NOAUTH Authentication required。
+      # 真遇上就把这里和 config.yaml 的 redis_addr 一起改成 16379。
       - "6379:6379"
     # 事件用 Pub/Sub、锁用 SET NX PX，都不需要持久化；
     # 但保留 AOF 便于排障时看历史命令。
@@ -32,6 +35,10 @@ services:
     image: mysql:8.4
     container_name: codebug-mysql
     ports:
+      # 默认端口。注意：如果本机有 WSL / 本地 MySQL 的端口转发占着
+      # 127.0.0.1:3306，容器照样 healthy，但连 127.0.0.1:3306 打到的是那个实例
+      # （更具体的绑定优先于 0.0.0.0），表现为「密码也对，却报 Access denied」。
+      # 真遇上就把这里和 .env 的 MYSQL_DSN 一起改成 13306。
       - "3306:3306"
     environment:
       MYSQL_ROOT_PASSWORD: codebug123
