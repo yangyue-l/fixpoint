@@ -203,7 +203,7 @@ internal/
   broker/           事件总线接口 + Redis Pub/Sub + 进程内降级
   coord/            多实例协调：仓库级分布式锁 + 任务取消信号（都是 Redis + 进程内降级）
   obs/              可观测性三件套：slog 装配、W3C traceparent、指标注册表
-  config/           配置加载：.env（密钥）+ 根目录 config.yaml（本地实配，不进仓库）
+  config/           配置加载：.env（密钥）+ 项目根 config/config.yaml（本地实配，不进仓库）
   mcpserver/        MCP 工具实现
 eval/cases/         5 个用例：阈值边界 / 分页越界 / 空输入 / UTF-8 截断 / 错误包装
 migrations/         建表脚本（001 建表 / 002 调用方 / 003 任务类型 / 004 验收强度与成本）
@@ -230,7 +230,7 @@ docker compose ps          # 六个都 healthy 再继续（redis/mysql/rabbitmq/
 
 # 2. 配置
 cp .env.example .env                                                 # 密钥
-cp config_example.yaml config.yaml   # 其余配置
+cp config/config_example.yaml config/config.yaml   # 其余配置
 
 # .env 只放密钥：
 #   OPENAI_API_KEY   模型密钥（必填）
@@ -239,15 +239,15 @@ cp config_example.yaml config.yaml   # 其余配置
 ```
 
 其余配置（端口、模型名、超时、阈值、限流、日志，以及带密码的连接串）都在
-`config.yaml` 里。**这份文件含密码，已在 `.gitignore` 中**，
+`config/config.yaml` 里。**这份文件含密码，已在 `.gitignore` 中**，
 仓库里只有同目录的 `config_example.yaml` 模板。加载优先级是
-「内置默认值 → `config.yaml` → 环境变量」，所以容器部署时用 `REDIS_ADDR=...`
+「内置默认值 → `config/config.yaml` → 环境变量」，所以容器部署时用 `REDIS_ADDR=...`
 覆盖即可，不必为环境差异重新打包。
 
 > **端口被本机 MySQL / Redis 抢占时会「连到别处」**：Windows 上 `127.0.0.1` 比 `0.0.0.0`
 > 更具体，而 Docker 发布在 `0.0.0.0:3306`、本机或 WSL 里的实例监听 `127.0.0.1:3306`，
 > 客户端会优先命中后者，表现为「容器健康、密码也对，却 Access denied」。
-> 这时不用改 compose，把 `config.yaml` 里的连接串换成 IPv6 回环即可：
+> 这时不用改 compose，把 `config/config.yaml` 里的连接串换成 IPv6 回环即可：
 > `tcp([::1]:3306)` 与 `redis_addr: "[::1]:6379"`。
 
 向量模型跑在宿主机上，不在 compose 里（复用已拉好的模型，不必再下载 1.2GB）：
@@ -258,7 +258,7 @@ ollama pull bge-m3          # 1.2GB，只需一次
 curl -s localhost:11434/api/tags   # 确认模型在
 ```
 
-没有 Ollama 就把 `config.yaml` 里的 `embedder` 改成 `hashing`——用字符 n-gram 兜底，
+没有 Ollama 就把 `config/config.yaml` 里的 `embedder` 改成 `hashing`——用字符 n-gram 兜底，
 召回质量差一些（只能对字面重合敏感），但整条链路照样跑通。
 
 # 3. 构建
@@ -300,7 +300,7 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 ## 配置项
 
 配置分两处，界线是「要不要提交」：密钥进 `.env`，其余（含带密码的连接串）
-进 `config.yaml`，而后者本身不进仓库。
+进 `config/config.yaml`，而后者本身不进仓库。
 
 ### `.env` —— 只放密钥（已在 `.gitignore`）
 
@@ -313,7 +313,7 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 > 模型密钥与调用方密钥即使写进配置文件也不会被读取——它们根本不在配置结构里，
 > 这一点有单元测试守着。连接串是例外：它可能带密码，靠 `.gitignore` 兜。
 
-### `config.yaml` —— 本地实配（不进仓库）
+### `config/config.yaml` —— 本地实配（不进仓库）
 
 模板是同目录的 `config_example.yaml`，`cp` 一份改改就能跑。
 
