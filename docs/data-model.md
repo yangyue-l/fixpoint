@@ -37,7 +37,8 @@ Task 1 ──── 0..1 Case        只有成功的修复才存，ID 复用 Tas
 | `changed_files` | int | 补丁涉及文件数，不含二进制 |
 | `changed_lines` | int | 增删行数之和 |
 | `prompt_tokens` / `completion_tokens` / `total_tokens` | int | 用量；网关不回 usage 时为 0（未知） |
-| `cost_micros` | int64 | 成本，微元（1 元 = 1e6）；未配单价时为 0 |
+| `cost_micros` | int64 | 成本，微元（1 元 = 1e6）：聚合口径，未配单价时为 0 |
+| `cost_yuan` | float64 | 同一笔钱的元表示，读取时由微元算出；不入表（`gorm:"-"`） |
 | `created_at` / `updated_at` | datetime(3) | 毫秒精度 |
 
 ### 状态机
@@ -177,7 +178,8 @@ pending ──► running ──► succeeded            │
 | `total` / `succeeded` / `failed` / `success_rate` | 基础计数 |
 | `avg_steps` / `avg_elapsed_ms` | 平均轮数与耗时 |
 | `avg_tokens` | 平均 token 用量 |
-| `total_cost_micros` | 累计成本（微元） |
+| `total_cost_micros` | 累计成本（微元，聚合口径） |
+| `total_cost_yuan` | 累计成本（元，展示口径） |
 | `inflight` | pending + running |
 
 ## 九、表结构

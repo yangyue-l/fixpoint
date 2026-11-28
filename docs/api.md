@@ -131,6 +131,7 @@ GET /api/v1/tasks/:id
   "completion_tokens": 1500,
   "total_tokens": 12900,
   "cost_micros": 34800,
+  "cost_yuan": 0.0348,
   "created_at": "2026-11-27T14:13:38.963+08:00",
   "updated_at": "2026-11-27T14:14:00.374+08:00"
 }
@@ -160,8 +161,9 @@ pending ──► running ──► succeeded
 表驱动的多个 case 只算一条（`t.Run` 子测试不重复计数）。
 `changed_files` 不含二进制产物（`go build` 留下的可执行文件属于验证副产品，
 既不会进 diff，也不该算作业务改动）。
-`cost_micros` 以**微元**计（1 元 = 1000000），整数是为了能直接 `SUM` / `AVG`；
-没配单价时为 `0`，表示只记量不计价。
+成本给两份：`cost_micros` 是**微元**整数（1 元 = 1000000），用来做 `SUM`/`AVG`
+——金额用浮点累加几万次会飘，而这是事故级的飘；`cost_yuan` 是同一笔钱的元表示，
+给人和前端直接显示。没配单价时两者都是 `0`，表示只记量不计价，**不是免费**。
 
 ---
 
@@ -233,14 +235,16 @@ GET /api/v1/stats
   "avg_elapsed_ms": 21546,
   "avg_tokens": 12900,
   "total_cost_micros": 417600,
+  "total_cost_yuan": 0.4176,
   "inflight": 1
 }
 ```
 
 `total` 只统计**已结束**的任务；`inflight` 是 `pending + running`，两者口径不同。
 
-`avg_tokens` / `total_cost_micros` 是这次新增的成本口径：只看成功率会被
-「便宜但经常失败」的配置骗过去，两个数字必须一起看。
+`avg_tokens` / `total_cost_yuan` 是成本口径：只看成功率会被「便宜但经常失败」的
+配置骗过去，两个数字必须一起看。`total_cost_micros` 是同额度的微元整数，
+给需要继续聚合的调用方用。
 
 ---
 

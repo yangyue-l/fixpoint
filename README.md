@@ -645,7 +645,7 @@ Fixture：`D:/tmp-codebug-fixture`，折扣边界 `>` 应为 `>=`，补丁 2 行
 
 | **密钥不外泄** | Redis 桶名只有调用方名字（`codebug:rl:task:demo`），全仓库与日志中无明文 |
 | **密钥轮换** | 同名两把密钥都通过鉴权、`Callers()=1 / Len()=2`；各请求一次后第 3 次 429（共用同一份额度） |
-| `GET /api/v1/stats` | `{"total":3,"succeeded":3,"success_rate":1,"avg_steps":6,"avg_elapsed_ms":21546,"avg_tokens":13200,"total_cost_micros":39600}` |
+| `GET /api/v1/stats` | `{"total":3,"succeeded":3,"success_rate":1,"avg_steps":6,"avg_elapsed_ms":21546,"avg_tokens":13200,"total_cost_micros":39600,"total_cost_yuan":0.0396}` |
 | **评估集**（`cmd/eval`，5 个带测试的已知 bug） | 5/5 通过；平均 6 轮 / 49.6s / 13.2k tokens；每个用例都真跑满 2 条断言才被判通过；补丁均 1 文件 2~5 行 |
 | **验收守卫** | 零测试仓库 `tests_run=0`，`REQUIRE_TESTS=true` 时判 `notests`；补丁超 10 文件 / 400 行判 `scope`；两者都不再混进成功 |
 | **跑评估时暴露的旧 bug** | build 阶段原本用 `-o <临时目录> ./...`，纯库模块会直接报 `no main packages to build`——所有没有 main 包的仓库都会被判成编译失败。已改为普通 `go build ./...`，由 diff 的二进制过滤兜底 |
