@@ -1,9 +1,10 @@
 // Package config 汇总运行期全部可调参数。
 //
-// 配置分两处，界线是「会不会泄漏」：
+// 配置分两处，界线是「要不要提交」：
 //
-//	.env（只放凭据，永不入库）   OPENAI_API_KEY / API_KEYS / MYSQL_DSN / RABBITMQ_URL / REDIS_PASSWORD
-//	config.yaml（可提交）       端口、模型名、超时、阈值、限流、日志……一切非敏感项
+//	.env（密钥，不进仓库）        OPENAI_API_KEY / API_KEYS
+//	config.yaml（本地实配，不进仓库）端口、超时、阈值，以及含密码的连接串
+//	config_example.yaml（进仓库） 上面那份的模板，密码留占位符
 //
 // 加载顺序：内置默认值 → config.yaml → 环境变量。
 // 环境变量排在最后是有意的：容器里改一个 REDIS_ADDR 就能覆盖镜像内置的 YAML，
@@ -26,12 +27,12 @@ var ErrMissingAPIKey = errors.New("未设置 OPENAI_API_KEY")
 
 // Config 是一次 agent 运行的全部外部输入。
 //
-// 前五个字段是凭据，只能来自环境变量（含 .env）：
-// 它们不是「默认可以留空」的配置项，而是绝不该出现在任何可提交文件里的秘密。
+// 凭据两组：模型密钥与调用方密钥只认环境变量；连接串（可能含密码）
+// 允许写在本地配置文件里——那份文件在 .gitignore 中，仓库里只有模板。
 type Config struct {
-	// —— 凭据：只从环境变量读取 ——
+	// —— 凭据：环境变量优先，其次本地配置文件 ——
 
-	APIKey        string // 模型密钥
+	APIKey        string // 模型密钥，只来自环境变量
 	APIKeys       string // "name:secret[:rpm[:task_rpm]],..."；为空则关闭鉴权
 	MySQLDSN      string // 为空则自动退化为内存存储
 	RabbitMQURL   string // 为空则用进程内队列（重启会丢在跑的任务）
@@ -172,7 +173,14 @@ func resolveConfigPath(paths []string) (path string, explicit bool) {
 		}
 		return "", true
 	}
-	for _, p := range []string{"config.yaml", "config.yml"} {
+	// 依次尝试：当前目录 → 包内。包内那份是本地实配（不进仓库），
+	// 从仓库根跑 ./bin/server.exe 时命中的是第三条；
+	// 从 cmd/xxx 里 go run 时命中的是第四条。不确定就用 CONFIG_FILE 指定。
+	for _, p := range []string{
+		"config.yaml", "config.yml",
+		"internal/config/config.yaml", "internal/config/config.yml",
+		"../internal/config/config.yaml",
+	} {
 		if isFile(p) {
 			return p, false
 		}
@@ -187,12 +195,13 @@ func isFile(p string) bool {
 
 // applyEnv 用环境变量覆盖，凭据字段只能在这里被赋值。
 func applyEnv(c *Config) {
-	// 凭据
+	// 凭据：环境变量优先，其次本地配置文件。
+	// APIKey / APIKeys 只认环境变量——它们不给 yaml 留口子。
 	c.APIKey = env("OPENAI_API_KEY", "")
 	c.APIKeys = env("API_KEYS", "")
-	c.MySQLDSN = env("MYSQL_DSN", "")
-	c.RabbitMQURL = env("RABBITMQ_URL", "")
-	c.RedisPassword = env("REDIS_PASSWORD", "")
+	c.MySQLDSN = env("MYSQL_DSN", c.MySQLDSN)
+	c.RabbitMQURL = env("RABBITMQ_URL", c.RabbitMQURL)
+	c.RedisPassword = env("REDIS_PASSWORD", c.RedisPassword)
 
 	// 非敏感项的覆盖，仅用于部署时临时改值
 	c.BaseURL = env("OPENAI_BASE_URL", c.BaseURL)

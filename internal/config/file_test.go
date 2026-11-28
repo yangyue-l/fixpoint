@@ -23,6 +23,8 @@ func clearEnv(t *testing.T) {
 		"HTTP_ADDR", "MAX_WORKERS", "OPENAI_MODEL", "OPENAI_API_KEY",
 		"REDIS_ADDR", "REPO_LOCK_TTL_SEC", "SSE_POLL_SEC", "WORKER",
 		"RATE_LIMIT_RPM", "CASE_RETENTION_DAYS", "EMBEDDER", "CONFIG_FILE",
+		// 这三项跑集成测试时会被导出，不清掉会让 yaml 的值被环境变量顶掉
+		"MYSQL_DSN", "RABBITMQ_URL", "REDIS_PASSWORD",
 	} {
 		t.Setenv(k, "")
 	}
@@ -134,17 +136,19 @@ func TestEnvOverridesYAML(t *testing.T) {
 	}
 }
 
-// TestSecretsOnlyFromEnv 是安全底线：
-// 即使有人把密钥写进配置文件，也不会被读进来——它们根本不在 fileConfig 里。
-func TestSecretsOnlyFromEnv(t *testing.T) {
+// TestModelSecretsOnlyFromEnv 是安全底线：
+// 模型密钥与调用方密钥即使写进配置文件也不会被读进来——它们根本不在
+// fileConfig 里，这是类型层面保证，不靠自觉。
+//
+// 连接串是刻意的例外：本地实配里就带着数据库密码，靠 .gitignore 兜，
+// 仓库里只留模板。所以这里断言的是「它能被读出来」，而不是反过来。
+func TestModelSecretsOnlyFromEnv(t *testing.T) {
 	clearEnv(t)
 	path := writeYAML(t, `
 openai_api_key: "leaked-in-yaml"
 api_key: "leaked-in-yaml"
 api_keys: "demo:leaked"
-mysql_dsn: "root:leaked@tcp(x)/y"
-rabbitmq_url: "amqp://leaked"
-redis_password: "leaked"
+mysql_dsn: "root:from-yaml@tcp(x)/y"
 `)
 
 	cfg, err := Load(path)
@@ -152,25 +156,29 @@ redis_password: "leaked"
 		t.Fatalf("加载失败: %v", err)
 	}
 	for name, got := range map[string]string{
-		"APIKey":        cfg.APIKey,
-		"APIKeys":       cfg.APIKeys,
-		"MySQLDSN":      cfg.MySQLDSN,
-		"RabbitMQURL":   cfg.RabbitMQURL,
-		"RedisPassword": cfg.RedisPassword,
+		"APIKey":  cfg.APIKey,
+		"APIKeys": cfg.APIKeys,
 	} {
 		if got != "" {
 			t.Errorf("%s 不该能从 YAML 读出来，实际 %q", name, got)
 		}
 	}
+	if cfg.MySQLDSN != "root:from-yaml@tcp(x)/y" {
+		t.Errorf("连接串应来自配置文件，实际 %q", cfg.MySQLDSN)
+	}
 
-	// 走环境变量则正常生效
+	// 走环境变量则正常生效，并且压过配置文件
 	t.Setenv("OPENAI_API_KEY", "from-env")
+	t.Setenv("MYSQL_DSN", "root:from-env@tcp(y)/z")
 	cfg, err = Load(path)
 	if err != nil {
 		t.Fatalf("加载失败: %v", err)
 	}
 	if cfg.APIKey != "from-env" {
 		t.Errorf("环境变量应能提供密钥，实际 %q", cfg.APIKey)
+	}
+	if cfg.MySQLDSN != "root:from-env@tcp(y)/z" {
+		t.Errorf("环境变量应压过配置文件，实际 %q", cfg.MySQLDSN)
 	}
 }
 

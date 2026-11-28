@@ -12,8 +12,12 @@ import (
 //
 // 为什么不直接给 Config 加 yaml tag：
 //  1. Config 里时间是 time.Duration，而配置文件里写 180 比写 180s 顺手；
-//  2. 敏感字段（密钥、含密码的连接串）不该出现在 YAML 里，
-//     用独立结构可以从类型层面保证「写进 YAML 也不会生效」。
+//  2. 模型密钥与调用方密钥不给 YAML 留口子（它们根本不在这个结构里），
+//     从类型层面保证「写进 YAML 也不会生效」。
+//
+// 连接串是个例外：它们可能带密码，所以实体文件 internal/config/config.yaml
+// 不进仓库，仓库里只有 config_example.yaml。会不会泄漏由 .gitignore 兜，
+// 而不是靠「这些字段读不到」。
 //
 // 默认值全部集中在这里（而不是 Config 的零值），
 // 这样「默认值」只有一处定义，改的时候不会漏。
@@ -59,6 +63,13 @@ type fileConfig struct {
 	RateLimitRPM         int `yaml:"rate_limit_rpm"`
 	TaskRateLimitRPM     int `yaml:"task_rate_limit_rpm"`
 	MaxInflightPerCaller int `yaml:"max_inflight_per_caller"`
+
+	// —— 存储与队列 ——
+	// 这两项可能含密码，所以实体文件 internal/config/config.yaml 不进仓库，
+	// 仓库里只放 config_example.yaml（密码留占位符）。
+	MySQLDSN      string `yaml:"mysql_dsn"`
+	RabbitMQURL   string `yaml:"rabbitmq_url"`
+	RedisPassword string `yaml:"redis_password"`
 
 	// —— 案例召回 ——
 	MilvusAddr        string  `yaml:"milvus_addr"`
@@ -168,6 +179,10 @@ func (fc fileConfig) toConfig() Config {
 		RedisAddr:   fc.RedisAddr,
 		RedisDB:     fc.RedisDB,
 		RedisPrefix: fc.RedisPrefix,
+
+		MySQLDSN:      fc.MySQLDSN,
+		RabbitMQURL:   fc.RabbitMQURL,
+		RedisPassword: fc.RedisPassword,
 
 		QueueName:       fc.QueueName,
 		RepoLockTTL:     time.Duration(fc.RepoLockTTLSec) * time.Second,

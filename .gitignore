@@ -8,6 +8,9 @@
 # 配置文件的本地覆盖（config.yaml 本身要提交）
 config.local.yaml
 
+# 本地实配：含连接密码，仓库里只留 config_example.yaml
+internal/config/config.yaml
+
 # 构建产物
 bin/
 *.exe

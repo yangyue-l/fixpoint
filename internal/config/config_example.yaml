@@ -1,0 +1,65 @@
+# 配置模板。复制一份改成本地实配：
+#
+#   cp internal/config/config_example.yaml internal/config/config.yaml
+#
+# config.yaml 里含连接密码，已加入 .gitignore；这份只有占位符，可以提交。
+# 模型密钥与调用方密钥不在这里——它们只从 .env 读（见 .env.example）。
+
+# 服务
+http_addr: ":8787"
+worker: true
+worker_metrics_addr: ""
+instance_id: ""
+
+# 模型
+base_url: "https://api.deepseek.com/v1"
+model: "deepseek-chat"
+max_iterations: 40
+llm_timeout_sec: 180
+verify_timeout_sec: 300
+
+# 结果可信度：不满足即判未通过（stage = notests / scope / budget）
+max_changed_files: 10
+max_changed_lines: 400
+require_tests: false
+token_budget: 0
+price_input_per_m: 0
+price_output_per_m: 0
+
+# Redis（地址被别的实例占用时，可换成 [::1]:6379 走 IPv6 连容器）
+redis_addr: "127.0.0.1:6379"
+redis_db: 0
+redis_prefix: "codebug"
+redis_password: ""
+
+# 存储与队列（不填则退化为内存存储 / 进程内队列）
+mysql_dsn: "root:CHANGE_ME@tcp(127.0.0.1:3306)/codebug?charset=utf8mb4&parseTime=true&loc=Local"
+rabbitmq_url: "amqp://codebug:CHANGE_ME@127.0.0.1:5672/"
+max_workers: 2
+queue_name: "codebug.tasks"
+
+# 仓库锁与 SSE
+repo_lock_ttl_sec: 90
+repo_lock_wait_sec: 180
+sse_poll_sec: 10
+
+# 限流与并发上限
+rate_limit_rpm: 120
+task_rate_limit_rpm: 10
+max_inflight_per_caller: 5
+
+# 案例召回（milvus_addr 留空则关闭）
+milvus_addr: ""
+case_collection: "codebug_cases"
+case_top_k: 3
+case_min_score: 0
+embedding_dim: 512
+case_retention_days: 90
+case_max_count: 5000
+embedder: "hashing"
+ollama_url: "http://127.0.0.1:11434"
+embedding_model: "bge-m3"
+
+# 日志
+log_level: "info"
+log_format: "json"
