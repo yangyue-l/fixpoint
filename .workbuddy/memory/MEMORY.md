@@ -13,19 +13,25 @@ gin 服务端为主体，MCP Server 与 CLI 共用同一套 agent 内核（简�
 3. 工具层拒绝写 `*_test.go`（防作弊）；`run_cmd` 白名单 + 拒绝 shell 元字符。
 4. eino 用 `adk.NewChatModelAgent`，不用已弃用的 `flow/agent/react`。
 5. 代码检索用 regex + glob 不上向量；milvus 只负责「历史案例召回」。
-6. 密钥只走环境变量，不进代码 / 文档 / 提交 / 日志。
-7. 多实例只认 Redis（`broker.Bus` / `lock.Locker`），降级必须打日志。
+6. 模型密钥/调用方密钥只走环境变量；连接串可写本地 `config.yaml`（该文件 gitignore，仓库只留 example）。
+7. 多实例只认 Redis（`broker.Bus` / `coord.Locker`），降级必须打日志。
 8. 任务派发只走队列，`internal/api` 禁止 `go runTask(...)`。
 9. 鉴权必须排在限流之前（否则未认证请求也能消耗配额）。
 
 ## 结构
 
-`cmd/{cr,mcp,server,worker,eval}`；`internal/` 20 包：app agent tools verify workspace store runner
-cancel queue auth ratelimit cases metrics logging trace api broker lock mcpserver config。
+`cmd/{cr,mcp,server,worker,eval}`；`internal/` 17 包：app agent tools verify workspace store runner
+queue auth ratelimit cases obs api broker coord mcpserver config。
 `migrations/001~004`；`eval/cases/`（5 个带测试的已知 bug）；`.github/workflows/ci.yml`（windows-latest）；
-`docs/{api,operations,development}.md` + CHANGELOG。
+`docs/{api,operations,development,structure,data-model}.md` + CHANGELOG。
 
 ## 关键设计与踩过的坑
+
+**包整理（十四期）**：`lock` + `cancel` → `internal/coord`（`Locker/LocalLocker/RedisLocker`、
+`Signal/LocalSignal/RedisSignal`）；`logging` + `trace` + `metrics` → `internal/obs`
+（`Setup/Continue/Start/NewRegistry`）。合并理由：两组各自共享同一份约定（降级日志怎么写 /
+同一个 ctx 装配一次）。`broker` 与 `queue` 故意不合（广播可丢 vs 必须 ack）。
+逐文件职责与依赖方向在 `docs/structure.md`，数据结构与状态机在 `docs/data-model.md`。
 
 **存储（gorm）**：`normalizeDSN` 必须 `ParseTime` + `ClientFoundRows`（后者否则 UPDATE 未变更时
 RowsAffected=0 被误判 ErrNotFound）；`UpdateTask` 用 `Select(字段)`（否则 Updates(struct) 跳过零值，
@@ -108,6 +114,10 @@ trace_id/span_id/request_id，`WithAttrs` 必须转发；`log.Printf` 桥接进 
   12.9k tokens，落库 `tests_run=1`、`changed_files=1`、`changed_lines=4`、`cost_micros=0`。
 
 ## 环境坑
+
+- 配置在项目根 `config.yaml`（本地实配，含连接密码，已 gitignore），
+  仓库里只有 `config_example.yaml`；`.env` 只剩模型密钥与调用方密钥。
+  默认查找顺序「当前目录 → 上一级」，测试里用 `t.Chdir(t.TempDir())` 隔离。
 
 - 本机 3306/6379 被 WSL 的 `wslrelay` 占着（绑 `127.0.0.1`，比 Docker 的 `0.0.0.0` 更具体），
   所以 `127.0.0.1:端口` 连到的是 WSL 那个实例。compose 保持**默认端口**，
