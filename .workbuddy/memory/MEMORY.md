@@ -45,6 +45,12 @@ RowsAffected=0 被误判 ErrNotFound）；`UpdateTask` 用 `Select(字段)`（�
 并发闸门从 `chan` 信号量改为 `prefetch`（随实例数放大）；quorum 队列 + `x-delivery-limit=3` → `.dlq`
 + prefetch；幂等靠 `runner.Handle` 查终态；进程退出 `Nack(requeue)` 不判 failed；
 失败分两类：handler error = 基础设施失败 → 死信；任务没修好 → 写库 + ack。
+**发布通道自愈**：`publisher()` 在 `pub == nil` 时重建；`Publish` 失败重试一次；
+`watchClose` 靠 `NotifyClose` + 指针比较清空（主动关闭一律先置 nil 再 Close）；
+`dropPublisher(ch)` 只关自己那一条。三条规则合起来才做到「一次故障只重建一条连接」。
+**发布确认**：通道 `Confirm(false)` + `PublishWithDeferredConfirm` + `WaitContext`（5s 独立超时，
+请求 ctx 未必有 deadline）；`dc == nil` 必须当失败（未开 confirm 时它返回 nil 而不报错）；
+确认超时不再重发（消息可能已入队，重复由终态检查吃掉）。实测代价 0.44ms → 9.17ms/条。
 
 **鉴权限流（四期/八期）**：`API_KEYS="name:secret[:rpm[:task_rpm]]"`，解析后只留 sha256，
 `Key` 无 Secret 字段；标识用 `Name` 不用 digest（换 key 不重置桶）；同名多密钥 = 轮换；
@@ -115,8 +121,8 @@ trace_id/span_id/request_id，`WithAttrs` 必须转发；`log.Printf` 桥接进 
 
 ## 环境坑
 
-- 配置在项目根 `config.yaml`（本地实配，含连接密码，已 gitignore），
-  仓库里只有 `config_example.yaml`；`.env` 只剩模型密钥与调用方密钥。
+- 配置在 `config/config.yaml`（本地实配，含连接密码，已 gitignore；**已从项目根挪进 `config/` 子目录**，
+  同目录还有 `config_example.yaml`）；`.env` 只剩模型密钥与调用方密钥。
   默认查找顺序「当前目录 → 上一级」，测试里用 `t.Chdir(t.TempDir())` 隔离。
 
 - 本机 3306/6379 被 WSL 的 `wslrelay` 占着（绑 `127.0.0.1`，比 Docker 的 `0.0.0.0` 更具体），
