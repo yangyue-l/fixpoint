@@ -19,6 +19,9 @@
 | `GET` | `/api/v1/tasks/:id` | 任务详情 |
 | `GET` | `/api/v1/tasks/:id/steps` | 执行步骤（审计用） |
 | `GET` | `/api/v1/tasks/:id/events` | SSE 实时事件流 |
+| `GET` | `/api/v1/tasks/:id/patch` | 下载补丁文件（`text/x-patch`） |
+| `POST` | `/api/v1/tasks/:id/apply` | 把补丁打回任务自己的仓库 |
+| `POST` | `/api/v1/tasks/:id/retry` | 失败任务续跑，接上一次的工作区 |
 | `POST` | `/api/v1/tasks/:id/cancel` | 取消任务 |
 | `POST` | `/api/v1/verify` | 只跑 build/vet/test，同样投递队列 |
 | `DELETE` | `/api/v1/cases/:id` | 下架一条历史案例 |
@@ -122,8 +125,11 @@ GET /api/v1/tasks/:id
   "model": "deepseek-v4.1-flash",
   "summary": "把两个严格大于改成大于等于",
   "diff": "-case total > 200:\n+case total >= 200:",
+  "base_commit": "0ef777398747a0c37d7ad702a0fdf806eb7497ca",
   "error": "",
   "caller": "demo",
+  "retry_of": "",
+  "resumed": false,
   "tests_run": 7,
   "changed_files": 1,
   "changed_lines": 2,
@@ -161,9 +167,119 @@ pending ──► running ──► succeeded
 表驱动的多个 case 只算一条（`t.Run` 子测试不重复计数）。
 `changed_files` 不含二进制产物（`go build` 留下的可执行文件属于验证副产品，
 既不会进 diff，也不该算作业务改动）。
+`base_commit` 是补丁所基于的提交（worktree 创建时的 HEAD）。没有它，`diff`
+只是一段无法定位的文本：既判断不了「现在还能不能打上」，也说不清改动发生在
+哪个版本之上。验证类任务不建 worktree，这一列为空。
 成本给两份：`cost_micros` 是**微元**整数（1 元 = 1000000），用来做 `SUM`/`AVG`
 ——金额用浮点累加几万次会飘，而这是事故级的飘；`cost_yuan` 是同一笔钱的元表示，
 给人和前端直接显示。没配单价时两者都是 `0`，表示只记量不计价，**不是免费**。
+
+---
+
+## 下载补丁
+
+```http
+GET /api/v1/tasks/:id/patch
+Authorization: Bearer <key>
+```
+
+返回 `text/x-patch`，`Content-Disposition` 里带 `<id>.patch`，可以直接存文件：
+
+```bash
+curl -s -H "Authorization: Bearer <key>" \
+  http://127.0.0.1:8080/api/v1/tasks/<id>/patch -o fix.patch
+```
+
+| 状态码 | 含义 |
+|---|---|
+| `200` | 补丁正文 |
+| `404` | 任务不存在，或任务没有产出补丁 |
+| `409` | 任务还没结束——跑一半的 diff 只是中间快照，拿去 apply 只会得到冲突 |
+
+---
+
+## 应用补丁
+
+```http
+POST /api/v1/tasks/:id/apply
+Authorization: Bearer <key>
+```
+
+无请求体。补丁只会打回**任务自己的仓库**（`repo_path`），不接受调用方另指路径——
+补丁属于哪个仓库是任务自己的属性，少一个能打错的地方。
+
+```json
+{
+  "applied": true,
+  "id": "0ca837c1-...",
+  "repo": "D:/code/myproject",
+  "base_commit": "0ef777398747a0c37d7ad702a0fdf806eb7497ca",
+  "files": 1
+}
+```
+
+四道闸门，任一不满足都不动仓库：
+
+| 检查 | 不满足时 |
+|---|---|
+| 任务必须是 `succeeded` | `409`——失败任务的 diff 是没通过验证的半成品 |
+| 任务必须记录了 `base_commit` | `409`——没有基线就无法确认补丁是否错位 |
+| 当前 HEAD 必须等于 `base_commit` | `409`，响应带 `expected` / `actual` 两个提交号 |
+| 必须拿到仓库锁（与修复任务共用同一把） | `503`——同一仓库有任务在跑，稍后重试 |
+
+内部流程是 `git apply --numstat` → `--check` → 真正 apply，前三步任何一步失败，
+工作区一个字节都不会被改。
+`--ignore-whitespace` 是给 CRLF 仓库用的：补丁由 LF 的 worktree 产出，直接打会整片失配，
+而那并不是补丁的错误。
+应用之后**不创建 commit、不切分支**——改哪个分支、要不要提交是人的决定，
+工具只负责把改动落到工作区。
+
+---
+
+## 续跑失败任务
+
+```http
+POST /api/v1/tasks/:id/retry
+Authorization: Bearer <key>
+Content-Type: application/json
+
+{
+  "hint": "折扣逻辑在 discount.go，注意边界值"
+}
+```
+
+`hint` 可省略；写了就会拼进新任务的问题描述，并一并进下一轮的 prompt。
+响应与提交任务一致：`202` + 新任务 ID。
+
+只有 `failed` 的任务能续跑——`succeeded` 已有结论，`pending`/`running` 还在跑，
+`canceled` 是调用方主动放弃的决定，替它续上等于不尊重那个决定。
+
+同一条修复链同时只允许一个尝试在跑：链上还有 `pending`/`running` 的任务时，
+续跑返回 `409` 并带上 `active` 条数。这不是限流，而是因为并发续跑读的是**同一个
+工作区**——后一份会在前一份没跑完的中间状态上动手，两份 token 也都白花。
+「查在跑 + 建任务」由一把按链名的短锁包住，并发点多次只会建出一条。
+
+续跑新建的是一条普通任务，因此同样占用调用方的并发配额：配额用尽时先返回
+`429`（带 `inflight` / `max`），而不是 `409`。
+
+**为什么新建一条任务，而不是把原任务重置回 pending**：
+
+| 理由 | 说明 |
+|---|---|
+| 历史不可覆盖 | 原任务的轮数、耗时、token、结论都要留着；「第几次才修好」是判断提示词好坏的唯一依据，覆盖写会让它彻底消失 |
+| 终态不可逆 | 重置要求 `failed → pending`，而幂等检查、取消幂等、SSE 收尾全都建立在「终态不会再变」之上 |
+| 工作区可复用 | 新任务的 `retry_of` 指向这条链的**第一次尝试**，整条链共用一个 worktree |
+
+续跑与首次执行的三点差异：
+
+- 上一次失败的工作区会被保留（验证未通过时不删目录），下一次尝试在里面接着改
+- prompt 里带上「上次卡在哪个阶段 + 失败摘要」，并要求它先看清已改内容，
+  再决定继续还是回退
+- 工作区如果已经被定时清理掉，续跑会自动退化成「从 HEAD 重来」；
+  任务详情里的 `resumed` 就是这件事的标记——`false` 表示这次没接上，是重跑
+
+`retry_of` 指向第一次尝试而不是上一次，是为了能用同一个值聚合整条链：
+「这个 bug 一共试了几次」是一句 `COUNT`，而不是一次递归。
 
 ---
 
@@ -252,13 +368,17 @@ GET /api/v1/stats
 
 | 状态码 | 场景 | 关键头 / 字段 |
 |---|---|---|
-| `400` | 请求体缺字段或 JSON 非法 | `error` |
+| `400` | 请求体缺字段、JSON 非法；应用补丁时读不出仓库 HEAD | `error` |
 | `401` | 没带密钥 / 密钥不对 | `WWW-Authenticate: Bearer realm="codebug"` |
-| `404` | 任务或案例不存在 | `error` |
-| `409` | 状态冲突（取消已结束的任务、案例库未启用） | `error` + 当前状态 |
+| `404` | 任务或案例不存在；任务没有产出补丁 | `error` |
+| `409` | 取消已结束的任务、案例库未启用 | `error` + 当前状态 |
+| `409` | 补丁未就绪（任务还在跑）或该任务没有补丁 | `status` |
+| `409` | 补丁无法落地：任务未通过验证 / 缺基线 / 基线漂移 / `git apply` 失败 | 基线漂移时带 `expected` + `actual` 两个提交号 |
+| `409` | 续跑时这条修复链上还有任务在跑 | `retry_of` + `active` |
 | `429` | 超出令牌桶配额 | `Retry-After: <秒>`、`retry_after_ms` |
 | `429` | 在跑任务数达上限 | `inflight` / `max`，`error` 文案与限流不同 |
 | `503` | 任务投递失败（broker 不可用） | 任务已落成 `failed`，不会挂在 pending |
+| `503` | 应用补丁时拿不到仓库锁（同仓库有任务在跑） | `detail` |
 
 两种 `429` 的区分方式：看响应体有没有 `inflight` 字段——有就是并发上限，没有就是限流。
 

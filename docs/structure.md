@@ -57,11 +57,11 @@ code_review/
     │   └── local.go             进程内降级（实际额度 = 配额 × 实例数）
     │
     ├── runner/                  执行层：任务从哪来、跑完怎么写回去
-    │   ├── runner.go            消费队列、取消监听、终态落库、案例定期清理（保留期 + 条数上限）
-    │   └── fixer.go             三入口共用内核：抢仓库锁 → 召回案例 → 跑引擎 → 存案例
+    │   ├── runner.go            消费队列、取消监听、终态落库、续跑 prompt、案例定期清理（保留期 + 条数上限）
+    │   └── fixer.go             三入口共用内核：抢仓库锁 → 复核任务 → 召回案例 → 跑引擎 → 存案例
     │
     ├── agent/                   模型侧
-    │   ├── engine.go            eino ADK 组装、ReAct 循环、token 累计、结果可信度判定（judge）
+    │   ├── engine.go            eino ADK 组装、ReAct 循环、token 累计、结果可信度判定（judge）、工作区复用与失败保留
     │   └── prompt.go            system prompt、用户 prompt（问题 + 历史案例 + 验收要求）、截断
     │
     ├── tools/                   模型能碰到的全部能力，只有 5 个
@@ -73,7 +73,8 @@ code_review/
     ├── verify/goverify.go       build → vet → test；解析 -json 统计真实用例数；失败输出压缩
     │
     ├── workspace/               隔离与度量
-    │   ├── worktree.go          detached worktree 的创建/关闭、diff（排除二进制）、改动规模统计
+    │   ├── worktree.go          detached worktree 的创建/复用/关闭、diff（排除二进制）、改动规模统计
+    │   ├── patch.go             取基线提交、把补丁打回仓库（先 numstat 再 check，失败不动工作区）
     │   └── sweep.go             清理被 kill 的进程留下的 worktree（目录年龄 > 1h）
     │
     ├── store/                   持久化，接口 + 两套实现
@@ -92,6 +93,7 @@ code_review/
     │   └── local.go             进程内广播（仅同进程可见）
     │
     ├── coord/                   多实例协调原语
+    │   ├── doc.go               包文档（为什么把 lock 与 cancel 合成一个包）
     │   ├── lock.go              Locker 接口、Handle（续约/释放/失锁通知）、仓库名归一化
     │   ├── lock_redis.go        SET NX PX + Lua 比较删除 + 看门狗按 TTL/3 续约
     │   ├── lock_local.go        进程内互斥（单实例兜底）
@@ -107,6 +109,7 @@ code_review/
     │   └── milvus.go            Milvus REST：建集合、插入、检索、按条件删、容量压缩
     │
     ├── obs/                     可观测性三件套
+    │   ├── doc.go               包文档（为什么把日志/追踪/指标合成一个包）
     │   ├── logging.go           slog 装配、自动注入 trace_id / request_id、标准库日志桥接
     │   ├── trace.go             W3C traceparent 解析与生成、span 生命周期
     │   └── metrics.go           指标注册表 + Prometheus 文本导出（手写，不引 SDK）
@@ -143,18 +146,3 @@ obs              → （无内部依赖）
 
 被违反时最典型的症状：在 `store` 里 import `api` 会形成环；在 `api` 里直接调
 `agent.Fix` 会让「换执行方式要改 HTTP 层」——一条铁律就是从这里来的。
-
-## 四、为什么把五个包并成两个
-
-之前 `lock` / `cancel` 是两个包、`logging` / `trace` / `metrics` 是三个包，
-现在合成 `coord` 与 `obs`。理由不是「包越少越好」，而是这两组各自共享同一份约定：
-
-- `lock` 与 `cancel` 都是「在 Redis 上放一个 key 让别的实例看见」，都提供
-  「接口 + Redis 实现 + 进程内降级」，降级要打日志这条约定原本写了两遍。
-- 日志 / 追踪 / 指标要在最外层装配一次、并且共用同一个 context。分成三个包时，
-  最容易出的偏差是「日志接了 trace_id，指标却没接」。
-
-没有合并的是 `broker`（广播，允许丢）与 `queue`（工作队列，必须 ack）——
-它们看起来都是「消息」，但可靠性语义相反，合并只会让 678 行更难找。
-`auth` 与 `ratelimit` 也没有合并：除了「鉴权排在限流之前」这条装配顺序，
-两者没有共享逻辑，合了反而让这条顺序约束看起来像包内细节。

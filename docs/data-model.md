@@ -31,8 +31,11 @@ Task 1 ──── 0..1 Case        只有成功的修复才存，ID 复用 Tas
 | `model` | string(64) | 用的哪个模型，换模型后对比数据要能区分 |
 | `summary` | text | 模型最后一段说明（只留最后一段） |
 | `diff` | mediumtext | 补丁，已排除二进制产物 |
+| `base_commit` | string(40) | 补丁所基于的提交；`verify` 任务为空。`diff` 脱离基线无法定位，也无法判断能否 apply |
 | `error` | text | 未通过时的原话（`stage` 的说明文字） |
 | `caller` | string(64) | 调用方名字；空表示未开鉴权，不参与并发配额 |
+| `retry_of` | string(36) | 续跑自哪次修复，指向该链的**第一次尝试**；空表示本次就是第一次。整条链靠它聚合，工作区也按它命名 |
+| `resumed` | bool | 是否真的复用了上一次的工作区；`retry_of` 非空而它为 `false` 表示续跑退化成了从头重跑 |
 | `tests_run` | int | 实际执行的测试函数数；`0` = 仓库无测试 |
 | `changed_files` | int | 补丁涉及文件数，不含二进制 |
 | `changed_lines` | int | 增删行数之和 |
@@ -187,13 +190,14 @@ pending ──► running ──► succeeded            │
 ```sql
 -- task：任务主表
 id, repo_path, problem, kind, status, stage, ok, steps, elapsed_ms,
-model, summary, diff, error, api_key, created_at, updated_at,
+model, summary, diff, base_commit, error, api_key, retry_of, resumed, created_at, updated_at,
 tests_run, changed_files, changed_lines,
 prompt_tokens, completion_tokens, total_tokens, cost_micros
 
 KEY idx_task_status_created (status, created_at)   -- 并发配额与列表
 KEY idx_task_repo (repo_path(191))                 -- 按仓库排查
 KEY idx_task_created (created_at)                  -- 列表倒序
+KEY idx_task_retry_of (retry_of)                   -- 按修复链聚合「试了几次」
 
 -- task_step：执行步骤
 id, task_id, seq, kind, tool_name, content, created_at

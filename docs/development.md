@@ -85,11 +85,14 @@ s.submit(c, task, queue.Job{TaskID: task.ID, ..., TraceParent: traceParentFrom(c
 `submit` 负责：落库 → 投递 → 202；投递失败会把任务落成 `failed` 并返回 503
 （不这么做任务会永远停在 pending）。
 
-新端点记得三件事：
+新端点记得四件事：
 
 1. 挂在 `v1` 组下（自动获得鉴权 + 限流）
-2. 有副作用的接口考虑是否要过并发配额（`s.admit`）
+2. 有副作用的接口考虑是否要过并发配额（`s.submitWithQuota`）
 3. 指标与日志：`/metrics` 的 HTTP 计数是中间件自动打的；业务指标要自己 `Inc`
+4. **同步文档**：`docs/api.md`（接口细节 + 错误码）、`README.md` 的接口表、`CHANGELOG.md`
+   的能力段。三处漏一处，下次看文档的人就会被误导——这次就出现过「代码改了 `-o` 的用法，
+   README 还写着已经改回来」这种情况
 
 ---
 
@@ -177,6 +180,7 @@ go run ./cmd/eval -json eval/last.json  # 留明细，便于和上一次的数�
 | MCP 客户端解析失败 | stdout 被 JSON-RPC 独占，任何 `fmt.Print` 都会污染协议流。日志一律 `log`/`slog`（stderr） |
 | 案例召回突然失效 | 宿主机 Ollama 没起（`ollama serve`）。它不在 compose 里 |
 | 换 embedder 后写入全失败 | 向量维度不匹配。启动时 `checkDim` 会拦，改 `CASE_COLLECTION` 或删集合 |
+| 任务落库报 `Unknown column 'xxx' in 'field list'` | 新加的迁移没执行。迁移只在**首次建库**时自动跑，已有库要按编号手动执行（`docs/operations.md` 有命令）。注意集成测试用的 `codebug_test` 每次都会重放全部迁移，所以「单测绿」不代表线上库是新的 |
 
 ---
 
@@ -186,3 +190,7 @@ go run ./cmd/eval -json eval/last.json  # 留明细，便于和上一次的数�
 - 中文注释 + 中文错误信息，与现有代码保持一致
 - 错误信息要能让人行动：`"集合是 512 维，当前 embedder 是 1024 维，请删除该集合或改用其它 CASE_COLLECTION"` 好过 `"dim mismatch"`
 - 新代码用 `slog.InfoContext(ctx, ...)` 带字段；存量的 `log.Printf` 会通过桥接输出成 JSON，不强制迁移
+- **包文档只写一处**。Go 会把任何紧挨 `package` 子句的注释都当成包注释，同包多个文件
+  都这么写，`go doc` 就会输出几段互不相关的话，`doc.go` 也就白放了。两种正确写法：
+  让注释与 `package` 之间**空一行**（它就成了文件级说明），或者把注释挪到它真正描述的
+  类型上（`coord` 的 `Locker` / `Signal` 就是这么改的）。改完用 `go doc <pkg>` 复查一眼。

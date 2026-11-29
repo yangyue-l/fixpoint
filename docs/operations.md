@@ -171,8 +171,11 @@ API 实例（`:8787/metrics`）与 worker（`WORKER_METRICS_ADDR`，如 `:19091`
 
 ### 仓库里出现奇怪的东西
 
-- `git worktree list` 里有不存在的目录 → 进程被 kill 留下的。重启任意实例会自动
-  `Sweep`（只清年龄 > 1 小时的），也可以手工 `git worktree prune`
+- `git worktree list` 里有不存在的目录 → 进程被 kill 留下的，或者失败任务保留的现场。
+  worker 每小时自动 `Sweep` 一次（只清年龄 > 1 小时的），实例启动时也会扫一次；
+  也可以手工 `git worktree prune`
+- `%TEMP%\codebug-wt-*` 越来越多 → 这些是失败任务的现场（保留给续跑）。正常会在
+  1 小时后被自动清掉；如果一直不清，先确认 worker 在跑（纯 API 实例不做定期清理）
 - 主工作区被改动过 → 不该发生。所有改动都在 `%TEMP%\codebug-wt-*` 里
 
 ---
@@ -203,6 +206,34 @@ curl -X DELETE -H "Authorization: Bearer $KEY" \
 
 案例 ID 就是任务 ID。删完之后那条不会再被召回。
 
+### 交付一个补丁
+
+```bash
+# 下载：直接得到一个标准 patch 文件
+curl -s -H "Authorization: Bearer $KEY" \
+  http://127.0.0.1:8787/api/v1/tasks/<task-id>/patch -o fix.patch
+
+# 或者让服务自己打回原仓库（只改工作区，不提交）
+curl -X POST -H "Authorization: Bearer $KEY" \
+  http://127.0.0.1:8787/api/v1/tasks/<task-id>/apply
+```
+
+应用前会比对当前 HEAD 与补丁基线，不一致返回 409 并给出 `expected` / `actual`——
+这时候别硬来，重新提交一次修复。apply 只改工作区：落到哪条分支、要不要提交，由人决定；
+同仓库有任务在跑时会返回 503（拿不到仓库锁），等它跑完再试。
+
+### 续跑一个失败任务
+
+```bash
+curl -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"hint":"折扣逻辑在 discount.go，注意边界值"}' \
+  http://127.0.0.1:8787/api/v1/tasks/<task-id>/retry
+```
+
+失败的工作区会保留 1 小时，续跑在同一个副本里接着改；现场已被清理就退化成从头重跑，
+任务详情里的 `resumed` 会记成 `false`。只有 `failed` 的任务能续跑，同一条链上还有
+任务在跑时返回 409（`active` 是链上在跑的条数）。
+
 ### 案例清理（保留期 + 条数上限）
 
 两个维度，都跑在 **worker** 的消费循环里，每 6 小时一次——纯 API 实例不清理，
@@ -219,12 +250,20 @@ curl -X DELETE -H "Authorization: Bearer $KEY" \
 
 ### 数据库迁移
 
-Docker 只在**首次建库**时执行 `migrations/`，之后的迁移要手动应用：
+Docker 只在**首次建库**时执行 `migrations/`，之后的迁移要按编号顺序手动应用：
 
 ```powershell
-Get-Content migrations/003_task_kind.sql -Raw |
+Get-Content migrations/005_task_base_commit.sql -Raw |
+  docker exec -i codebug-mysql mysql -uroot -p<pwd> codebug
+Get-Content migrations/006_task_retry.sql -Raw |
+  docker exec -i codebug-mysql mysql -uroot -p<pwd> codebug
+Get-Content migrations/007_task_resumed.sql -Raw |
   docker exec -i codebug-mysql mysql -uroot -p<pwd> codebug
 ```
+
+`005` 到 `007` 对已有库都是**必须执行**的：这些列都在 gorm 的写入字段里，
+缺列不会静默忽略，而是让整条任务落库失败——`base_commit`、`resumed` 影响终态更新，
+`retry_of` 影响创建。
 
 ### 备份
 
