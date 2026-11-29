@@ -1,16 +1,3 @@
-// 分布式锁：把「同一仓库并发提交」从浪费变成串行。
-//
-// 为什么需要：每个任务都会在仓库上开一个 detached git worktree 并跑 go 编译。
-// 同一仓库同时跑两个任务不冲突（worktree 隔离），但白烧一份 CPU，
-// 而且两个任务的 diff 会互相干扰。仓库级互斥锁把它变成排队。
-//
-// 实现要点（面试会问的三点）：
-//
-//  1. 加锁必须带过期时间（SET NX PX），否则进程被 kill 就永远死锁。
-//  2. 解锁必须校验持有者（Lua 脚本 compare-and-delete），
-//     否则「A 超时释放、B 拿到锁、A 把 B 的锁删了」这种经典事故会发生。
-//  3. 过期时间必须自动续约（看门狗）。一次修复动辄一分钟，
-//     固定 TTL 要么太长（死锁窗口大）要么太短（任务跑一半锁没了）。
 package coord
 
 import (
@@ -32,7 +19,19 @@ var ErrBusy = errors.New("锁被占用")
 // ErrLockLost 表示释放时发现锁已经不属于自己（过期或被抢占）。
 var ErrLockLost = errors.New("锁已丢失")
 
-// Locker 是加锁入口。
+// Locker 是仓库级互斥锁的加锁入口：把「同一仓库并发提交」从浪费变成串行。
+//
+// 为什么需要：每个任务都会在仓库上开一个 detached git worktree 并跑 go 编译。
+// 同一仓库同时跑两个任务不冲突（worktree 隔离），但白烧一份 CPU，
+// 而且两个任务的 diff 会互相干扰。仓库级互斥锁把它变成排队。
+//
+// 实现要点（面试会问的三点）：
+//
+//  1. 加锁必须带过期时间（SET NX PX），否则进程被 kill 就永远死锁。
+//  2. 解锁必须校验持有者（Lua 脚本 compare-and-delete），
+//     否则「A 超时释放、B 拿到锁、A 把 B 的锁删了」这种经典事故会发生。
+//  3. 过期时间必须自动续约（看门狗）。一次修复动辄一分钟，
+//     固定 TTL 要么太长（死锁窗口大）要么太短（任务跑一半锁没了）。
 type Locker interface {
 	// Acquire 尝试加锁一次，拿不到立即返回 ErrBusy。
 	Acquire(ctx context.Context, name string, ttl time.Duration) (*Handle, error)

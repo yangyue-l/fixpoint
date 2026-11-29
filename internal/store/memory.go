@@ -119,6 +119,23 @@ func (m *Memory) CountInflight(_ context.Context, caller string) (int, error) {
 	return n, nil
 }
 
+// CountActiveRetries 实现 Store。
+func (m *Memory) CountActiveRetries(_ context.Context, retryOf string) (int, error) {
+	if retryOf == "" {
+		return 0, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, t := range m.tasks {
+		if t.RetryOf == retryOf && (t.Status == StatusPending || t.Status == StatusRunning) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// Stats 实现 Store。
 func (m *Memory) Stats(_ context.Context) (*Stats, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

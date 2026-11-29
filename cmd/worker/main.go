@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/liu/codebug/internal/app"
@@ -43,7 +44,9 @@ func main() {
 		log.Fatal("未设置 OPENAI_API_KEY，无法调用模型")
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// 同时监听 SIGTERM：worker 通常由编排系统管理，只认 Ctrl+C 会导致
+	// 停实例时进程被直接杀掉，未 ack 的消息全靠心跳超时才重投。
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	a, err := app.Build(ctx, cfg)

@@ -31,10 +31,30 @@ type Request struct {
 	// 为空表示这次修复不入库（比如只想跑一次、不想污染召回结果）。
 	CaseID string
 
+	// WorkID 是工作区目录的命名依据。续跑要靠它找回上一次失败留下的现场，
+	// 所以同一条修复链上的所有尝试必须传同一个值（链的第一次尝试的 ID）。
+	// 为空则用随机目录，续跑自然也就无从谈起。
+	WorkID string
+	// ResumeDir 非空时优先复用该工作区；复不上（已被清理）则回落到新建。
+	ResumeDir string
+	// KeepOnFailure 表示未通过时保留工作区，供下一次续跑接上。
+	KeepOnFailure bool
+
+	// StillValid 在拿到仓库锁之后、开跑之前调用。返回 false 表示这个任务
+	// 已经不需要跑了——典型场景是消息重投，而另一个实例刚好把它跑完了。
+	// 没有这道校验，排队等锁的那个实例会在锁释放后把同一个任务再跑一遍。
+	StillValid func(context.Context) bool
+
 	// OnEvent 是执行过程的实时回调，可为 nil。
 	// HTTP 入口用它推 SSE + 落库，CLI 用它打进度，MCP 暂时不用。
 	OnEvent func(agent.Event)
 }
+
+// ErrAbandoned 表示任务在等待仓库锁期间已经不需要跑了（别处已完成或已取消）。
+//
+// 它不是失败：任务本身有结论，只是轮不到这个实例写。调用方应当直接 ack，
+// 而不是把它记成 failed —— 那会把「重复投递」算成一次真实的修复失败。
+var ErrAbandoned = errors.New("任务已不需要执行")
 
 // Engine 是执行内核依赖的模型引擎。
 //
@@ -121,6 +141,14 @@ func (f *Fixer) Fix(ctx context.Context, req Request) (*agent.Report, error) {
 		}
 	}()
 
+	// 排队等锁期间，任务可能已经被别的实例跑完（消息重投 + 心跳误判）。
+	// 拿到锁的第一件事是回头看一眼，否则这里会把同一个任务再执行一遍，
+	// 白烧一轮 token，还会把结论覆盖成第二次的结果。
+	if req.StillValid != nil && !req.StillValid(lockCtx) {
+		log.Printf("[%s] %s 在排队等锁期间已有结论，放弃本次执行", f.cfg.InstanceID, req.CaseID)
+		return nil, ErrAbandoned
+	}
+
 	// 开工前先看看历史上有没有修过类似的问题。召回失败不影响本次修复。
 	hints := f.recallHints(lockCtx, req.Problem)
 	if len(hints) > 0 {
@@ -136,6 +164,9 @@ func (f *Fixer) Fix(ctx context.Context, req Request) (*agent.Report, error) {
 		MaxIterations: req.MaxIterations,
 		AllowTestEdit: req.AllowTestEdit,
 		Hints:         hints,
+		WorkID:        req.WorkID,
+		ResumeDir:     req.ResumeDir,
+		KeepOnFailure: req.KeepOnFailure,
 		OnEvent: func(ev agent.Event) {
 			f.emit(req, ev)
 		},

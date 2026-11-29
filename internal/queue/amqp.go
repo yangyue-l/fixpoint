@@ -181,9 +181,16 @@ func (q *AMQP) Consume(ctx context.Context, h Handler) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		started := time.Now()
 		err := q.consumeOnce(ctx, h)
 		if ctx.Err() != nil {
 			return nil
+		}
+		// 稳定跑过一段时间后再断线，说明连接本身是好的，退避回到起点。
+		// 不重置的话，一次成功运行之后 backoff 会永远停在 30s——
+		// RabbitMQ 重启时每个 worker 都要空等半分钟才开始接新任务。
+		if time.Since(started) > 30*time.Second {
+			backoff = time.Second
 		}
 		log.Printf("RabbitMQ 消费中断，%s 后重连: %v", backoff, err)
 		select {

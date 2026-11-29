@@ -12,9 +12,12 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
+	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -26,6 +29,7 @@ import (
 	"github.com/liu/codebug/internal/obs"
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/store"
+	"github.com/liu/codebug/internal/workspace"
 )
 
 // taskTimeout 是单次任务的硬上限。agent 会自己控制轮数，
@@ -83,8 +87,48 @@ const casePruneInterval = 6 * time.Hour
 // Serve 消费队列直到 ctx 结束。
 func (r *Runner) Serve(ctx context.Context, q queue.Queue) error {
 	log.Printf("[%s] 开始消费任务队列（mode=%s）", r.d.Cfg.InstanceID, q.Mode())
-	go r.pruneCases(ctx) // 案例保留期，和消费循环同生命周期
+	go r.pruneCases(ctx)     // 案例保留期，和消费循环同生命周期
+	go r.sweepWorktrees(ctx) // 失败现场会保留，必须定期收
 	return q.Consume(ctx, r.Handle)
+}
+
+// sweepInterval 是遗留工作区的检查频率。
+//
+// 和案例清理一样，这是「迟早要做」的事，不是实时要求，
+// 没必要比 1 小时更勤——每次都要遍历临时目录并反查 git 归属。
+const sweepInterval = time.Hour
+
+// sweepWorktrees 定期清理没人认领的临时工作区。
+//
+// 为什么不能只靠启动时扫一次：以前失败也会删工作区，遗留只可能是进程被 kill
+// 造成的，启动扫一次足够。现在失败会主动保留现场供续跑，一个跑几个月不重启的
+// 实例就会一直攒目录，直到把临时盘吃满。
+//
+// 1 小时的门槛与「现场保鲜期」是同一个假设：单任务硬上限 30 分钟，复用时会刷新
+// 目录时间戳，所以超过 1 小时没人动过的目录一定是没人要了。
+func (r *Runner) sweepWorktrees(ctx context.Context) {
+	t := time.NewTicker(sweepInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			// 用不会被取消的 context：清理进行到一半赶上进程退出，
+			// 也应该把这一批删完，否则下次启动要从头再来一遍。
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+			n, err := workspace.Sweep(cctx, os.TempDir(), time.Hour)
+			cancel()
+			if err != nil {
+				log.Printf("[%s] 清理遗留工作区失败（下个周期再试）: %v", r.d.Cfg.InstanceID, err)
+				continue
+			}
+			if n > 0 {
+				log.Printf("[%s] 已清理 %d 个遗留工作区（超过 1 小时无人认领）",
+					r.d.Cfg.InstanceID, n)
+			}
+		}
+	}
 }
 
 // pruneCases 定期清理过期案例。
@@ -225,9 +269,15 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 
 	// 状态改成 running 放在抢锁之前：worker 接手的那一刻它就已经在跑了，
 	// 只是在排队等仓库锁。等锁期间还显示 pending 会让调用方误以为消息丢了。
+	//
+	// 这里只改状态，不改 repo_path：更新语句的字段列表里没有它，
+	// 写回去是无效操作（repo 为空时已经从任务记录回落到局部变量了）。
 	task.Status = store.StatusRunning
-	task.RepoPath = repo
-	_ = r.d.Store.UpdateTask(runCtx, task)
+	if err := r.d.Store.UpdateTask(runCtx, task); err != nil {
+		// 写不进去也继续跑：任务记录还在，只是前端会多显示一会儿 pending。
+		// 但不能静默——否则「任务一直 running」永远查不到原因。
+		log.Printf("[%s] 任务 %s 置为 running 失败（继续执行）: %v", r.d.Cfg.InstanceID, task.ID, err)
+	}
 
 	// 取消监听。为什么不能只靠 API 改库：任务可能正跑在别的实例上，
 	// 那个实例根本不会去轮询数据库，只能靠信号叫停。
@@ -246,6 +296,13 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 		}()
 	}
 
+	// 续跑与「这条修复链的第一次尝试」共用一个工作区：链上所有尝试都指向
+	// 同一个 root，目录名因此固定，失败留下的现场下一次能接着改。
+	root := task.RetryOf
+	if root == "" {
+		root = task.ID
+	}
+
 	start := time.Now()
 	var rep *agent.Report
 	if task.KindOrFix() == store.TaskKindVerify {
@@ -253,10 +310,16 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 	} else {
 		rep, err = r.fx.Fix(runCtx, Request{
 			Repo:          repo,
-			Problem:       problem,
+			Problem:       r.resumePrompt(runCtx, task, problem),
 			MaxIterations: job.MaxIterations,
 			AllowTestEdit: job.AllowTestEdit,
 			CaseID:        task.ID,
+			WorkID:        root,
+			ResumeDir:     resumeDir(task, root),
+			// HTTP 入口有「再试一次」按钮，失败现场值得留；CLI / MCP 不传，
+			// 一次性调用留着只会变成垃圾。
+			KeepOnFailure: true,
+			StillValid:    r.stillPending(task.ID),
 			OnEvent: func(ev agent.Event) {
 				// 先广播再落库：实时性优先，落库慢一点不影响客户端观感
 				if pubErr := r.d.Bus.Publish(runCtx, task.ID, ev); pubErr != nil {
@@ -273,6 +336,11 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 		})
 	}
 	if err != nil {
+		// 任务已有结论（重投 + 心跳误判时常见）：ack 掉即可，不能记成失败。
+		if errors.Is(err, ErrAbandoned) {
+			log.Printf("[%s] 任务 %s 已有结论，本次执行放弃", r.d.Cfg.InstanceID, task.ID)
+			return nil
+		}
 		// 进程正在退出（ctx 被取消）时不能把任务判死：
 		// 它只是被中断了，应该回到队列让别的实例接着跑。
 		if ctx.Err() != nil {
@@ -305,6 +373,12 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 	task.ElapsedMS = rep.Elapsed.Milliseconds()
 	task.Summary = rep.Summary
 	task.Diff = rep.Diff
+	// 基线必须和补丁一起落库：只有 diff 没有基线，事后既判断不了补丁
+	// 还能不能打上，也说不清它是基于哪个版本产出的。
+	task.BaseCommit = rep.BaseCommit
+	// 续跑有没有真的接上，必须记下来。它区分「接着上次改」和「现场没了、
+	// 从 HEAD 重跑」——两者的成本和结论都不一样，光看状态看不出来。
+	task.Resumed = rep.Resumed
 	// 验收强度与成本一并落库：只存「成功/失败」，事后就没法区分
 	// 「跑了两百条断言才通过」和「仓库压根没测试、编译过就算过」。
 	task.TestsRun = rep.Verify.TestsRun
@@ -373,6 +447,66 @@ func (r *Runner) verifyTask(ctx context.Context, repo string) (*agent.Report, er
 		return nil, err
 	}
 	return &agent.Report{OK: res.OK, Verify: res, Elapsed: time.Since(start)}, nil
+}
+
+// resumeDir 返回续跑要复用的工作区路径；首次尝试返回空（走新建）。
+func resumeDir(task *store.Task, root string) string {
+	if task.RetryOf == "" {
+		return ""
+	}
+	return workspace.WorktreePath(root)
+}
+
+// resumePrompt 把上一次尝试的现场拼进问题描述。
+//
+// 只拼给执行时看，不覆盖库里的 problem：任务列表里该显示用户当初怎么描述的，
+// 而不是一坨带验证输出的长文本。
+func (r *Runner) resumePrompt(ctx context.Context, task *store.Task, problem string) string {
+	if task.RetryOf == "" {
+		return problem
+	}
+	prev, err := r.d.Store.GetTask(ctx, task.RetryOf)
+	if err != nil {
+		log.Printf("[%s] 读取上一次尝试 %s 失败（按首次尝试执行）: %v",
+			r.d.Cfg.InstanceID, task.RetryOf, err)
+		return problem
+	}
+
+	var sb strings.Builder
+	sb.WriteString(problem)
+	sb.WriteString("\n\n## 上一次尝试（续跑）\n")
+	fmt.Fprintf(&sb, "上一次尝试卡在 %s 阶段，没有通过验收。\n", prev.Stage)
+	if e := strings.TrimSpace(prev.Error); e != "" {
+		sb.WriteString("上次的失败信息：\n```\n" + clipText(e, 1200) + "\n```\n")
+	}
+	sb.WriteString("\n工作区里保留着上次的改动，请在此基础上继续，不要从头重来。\n")
+	sb.WriteString("如果你判断上次的方向是错的，先用 git diff 看清已经改了什么，回退这些改动再换思路。\n")
+	return sb.String()
+}
+
+// stillPending 返回一个「这个任务还需要执行吗」的判断，供抢到锁之后复核。
+func (r *Runner) stillPending(id string) func(context.Context) bool {
+	return func(ctx context.Context) bool {
+		// 用不会被取消的 context：这把校验的时机恰好是在锁里，
+		// 而传进来的 lockCtx 可能因为锁丢失已经取消了，用它查库会查不出结论。
+		qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		t, err := r.d.Store.GetTask(qctx, id)
+		if err != nil {
+			// 查不到就别拦：宁可多跑一次，也不该因为一次库抖动把任务丢掉
+			return true
+		}
+		return !terminal(t.Status)
+	}
+}
+
+// clipText 按字符截断，避免把 UTF-8 切坏。
+func clipText(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "...（已截断）"
 }
 
 // markCanceled 把任务落成 canceled。

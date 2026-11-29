@@ -8,17 +8,20 @@ package workspace
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Workspace 是一个隔离的临时 git 工作区。
 type Workspace struct {
 	repoRoot string // 用户原始仓库，仅用于 git worktree 管理
 	dir      string // agent 的实际作业目录
+	head     string // 创建时的 HEAD，补丁的基线
 }
 
 // Abs 校验目录存在并返回绝对路径。
@@ -34,8 +37,20 @@ func Abs(p string) (string, error) {
 	return abs, nil
 }
 
-// Open 在 repoRoot 的 HEAD 上创建隔离工作区。
+// worktreePrefix 是临时工作区目录的统一前缀，sweep 靠它识别遗留物。
+const worktreePrefix = "codebug-wt-"
+
+// Open 在 repoRoot 的 HEAD 上创建隔离工作区，目录名随机。
 func Open(ctx context.Context, repoRoot string) (*Workspace, error) {
+	return OpenID(ctx, repoRoot, "")
+}
+
+// OpenID 用 id 命名工作区目录。
+//
+// 命名可控是续跑的前提：任务失败后工作区会被保留，下一次尝试要能凭同一个
+// id 找到它、接着上次的改动往下走。id 为空时退回随机目录——CLI 与评估
+// 这类一次性场景不需要续跑，也不该为它们引入命名约束。
+func OpenID(ctx context.Context, repoRoot, id string) (*Workspace, error) {
 	abs, err := Abs(repoRoot)
 	if err != nil {
 		return nil, err
@@ -43,23 +58,97 @@ func Open(ctx context.Context, repoRoot string) (*Workspace, error) {
 	if _, err := git(ctx, abs, "rev-parse", "--git-dir"); err != nil {
 		return nil, fmt.Errorf("%s 不是 git 仓库（隔离与 diff 都依赖 git）: %w", abs, err)
 	}
-
-	tmp, err := os.MkdirTemp("", "codebug-wt-")
+	// 基线先取到手：它既是 worktree 的起点，也是将来「补丁能不能打回去」的
+	// 唯一凭据。放在建目录之前，空仓库（没有提交）能在这里就失败干净。
+	head, err := Head(ctx, abs)
 	if err != nil {
-		return nil, fmt.Errorf("创建临时目录失败: %w", err)
+		return nil, err
 	}
-	// git worktree add 要求目标路径不存在或为空，这里先移除占位目录交给 git 创建
+
+	var tmp string
+	if id == "" {
+		tmp, err = os.MkdirTemp("", worktreePrefix)
+		if err != nil {
+			return nil, fmt.Errorf("创建临时目录失败: %w", err)
+		}
+	} else {
+		tmp = WorktreePath(id)
+	}
+	// git worktree add 要求目标路径不存在或为空，这里先移除占位目录交给 git 创建。
+	// 目录非空只可能出现在「上一次的遗留物没法复用」的场景——那种情况下
+	// 它的内容本来就已经不可信了。
 	if err := os.RemoveAll(tmp); err != nil {
 		return nil, err
 	}
 	if _, err := git(ctx, abs, "worktree", "add", "--detach", tmp, "HEAD"); err != nil {
 		return nil, fmt.Errorf("创建 worktree 失败: %w", err)
 	}
-	return &Workspace{repoRoot: abs, dir: tmp}, nil
+	return &Workspace{repoRoot: abs, dir: tmp, head: head}, nil
+}
+
+// Resume 复用一个已存在的工作区（续跑）。
+//
+// 三件事必须校验，否则等于让调用方随便指一个目录当工作区：
+//  1. 目录存在——它可能已经被 sweep 清掉了；
+//  2. 它确实是这个仓库的 worktree——靠 .git 文件反查归属；
+//  3. 能读出 HEAD，作为这次补丁的基线。
+//
+// 校验失败时返回错误，由调用方决定是否回退到「重新开一个」。
+func Resume(ctx context.Context, repoRoot, dir string) (*Workspace, error) {
+	abs, err := Abs(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		return nil, fmt.Errorf("工作区不存在（可能已被清理）: %s", dir)
+	}
+	owner := repoOf(dir)
+	if owner == "" {
+		return nil, fmt.Errorf("%s 不是 git worktree", dir)
+	}
+	if !samePath(owner, abs) {
+		return nil, fmt.Errorf("工作区 %s 属于仓库 %s，不是 %s", dir, owner, abs)
+	}
+	head, err := git(ctx, dir, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("读取工作区 HEAD 失败: %w", err)
+	}
+
+	// 刷新目录时间戳。清理器只按目录年龄判断「有没有人要」，而复用的现场
+	// 往往已经放了几十分钟——不刷新的话，一个正在里面跑的任务会被另一个
+	// 实例的清理器当成遗留物整个删掉。
+	now := time.Now()
+	if err := os.Chtimes(dir, now, now); err != nil {
+		log.Printf("刷新工作区时间戳失败（清理器可能误判，跳过）: %v", err)
+	}
+
+	return &Workspace{repoRoot: abs, dir: dir, head: strings.TrimSpace(head)}, nil
+}
+
+// WorktreePath 返回任务 id 对应的工作区路径，不保证存在。
+func WorktreePath(id string) string {
+	if id == "" {
+		return ""
+	}
+	return filepath.Join(os.TempDir(), worktreePrefix+id)
+}
+
+// samePath 比较两个路径是否指向同一位置。Windows 路径大小写不敏感，
+// 而 git 回写的路径大小写未必与配置里的一致。
+func samePath(a, b string) bool {
+	ca, err1 := filepath.Abs(filepath.Clean(a))
+	cb, err2 := filepath.Abs(filepath.Clean(b))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return strings.EqualFold(ca, cb)
 }
 
 // Dir 返回 agent 的作业目录。
 func (w *Workspace) Dir() string { return w.dir }
+
+// Head 返回补丁所基于的提交。
+func (w *Workspace) Head() string { return w.head }
 
 // RepoRoot 返回用户原始仓库路径。
 func (w *Workspace) RepoRoot() string { return w.repoRoot }
@@ -100,7 +189,7 @@ func (w *Workspace) Diff(ctx context.Context) (string, error) {
 		return out, err
 	}
 	if len(binaries) > 0 {
-		out += "\n（以下二进制产物未纳入 diff：" + strings.Join(binaries, ", ") + "）\n"
+		out += diffBinaryNotePrefix + strings.Join(binaries, ", ") + "）\n"
 	}
 	return out, nil
 }

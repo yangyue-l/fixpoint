@@ -29,6 +29,17 @@ type Options struct {
 	// OnEvent 是执行过程的实时回调，SSE 推流和审计落库都靠它。
 	// 必须是并发安全的：它在 agent 循环里被同一 goroutine 顺序调用。
 	OnEvent func(Event)
+
+	// WorkID 是工作区目录的命名依据，为空则用随机目录。
+	//
+	// 有固定名字才谈得上续跑：失败后工作区被保留，下一次尝试凭同一个
+	// id 就能找回来。CLI / 评估不需要续跑，传空即可。
+	WorkID string
+	// ResumeDir 非空时优先复用该工作区；复不上（已被清理）则回落到新建。
+	ResumeDir string
+	// KeepOnFailure 表示验证未通过时保留工作区，供下一次续跑接上。
+	// 只有会有人点「再试一次」的入口才该打开它——CLI 与评估打开只会留垃圾。
+	KeepOnFailure bool
 }
 
 // Hint 是一条历史修复案例的摘要。
@@ -58,6 +69,16 @@ type Report struct {
 	Diff    string        `json:"diff"`
 	Verify  verify.Result `json:"verify"`
 	Elapsed time.Duration `json:"-"`
+
+	// BaseCommit 是这份补丁所基于的提交。
+	//
+	// 它让 diff 从「一段文本」变成「一个可验证的变更」：调用方据此判断
+	// 补丁还能不能打上，也据此说清改动发生在哪个版本之上。
+	BaseCommit string `json:"base_commit"`
+
+	// Resumed 表示这次是在上一次失败留下的工作区里继续，而不是从 HEAD 重开。
+	// 它是「续跑真的接上了」与「续跑退化成重跑」的唯一区分依据。
+	Resumed bool `json:"resumed"`
 
 	// Change 是补丁规模，同时充当「可信度」证据：
 	// 改动越大，这个「通过」越可能只是碰巧没被现有用例覆盖到。
@@ -93,12 +114,17 @@ func (e *Engine) Model() string { return e.cfg.Model }
 func (e *Engine) Fix(ctx context.Context, repoRoot, problem string, opts Options) (*Report, error) {
 	start := time.Now()
 
-	ws, err := workspace.Open(ctx, repoRoot)
+	ws, resumed, err := e.openWorkspace(ctx, repoRoot, opts)
 	if err != nil {
 		return nil, err
 	}
-	// 清理必须用独立的 context：业务 ctx 往往已经超时/取消，那时就删不掉 worktree 了
+	// 验证没过时可能要把工作区留给下一次续跑，清理动作因此受一个标志位控制。
+	// 清理必须用独立的 context：业务 ctx 往往已经超时/取消，那时就删不掉 worktree 了。
+	keepWorktree := false
 	defer func() {
+		if keepWorktree {
+			return
+		}
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		_ = ws.Close(cleanCtx)
@@ -201,11 +227,21 @@ loop:
 	totalTokens := promptTokens + completionTokens
 	res = e.judge(res, st, budgetHit, totalTokens)
 
+	// 失败的现场比成功的更值钱：成功的现场删掉只损失一次复现机会，
+	// 失败的现场删掉就等于把「为什么没修好」连同改了一半的代码一起扔掉，
+	// 下一次续跑只能从 HEAD 重来。
+	keepWorktree = opts.KeepOnFailure && !res.OK
+	if keepWorktree {
+		log.Printf("验证未通过（%s），保留工作区 %s 供续跑", res.Stage, ws.Dir())
+	}
+
 	return &Report{
 		OK:               res.OK,
 		Steps:            steps,
 		Summary:          strings.TrimSpace(summary.String()),
 		Diff:             diff,
+		BaseCommit:       ws.Head(),
+		Resumed:          resumed,
 		Verify:           res,
 		Elapsed:          time.Since(start),
 		Change:           st,
@@ -280,6 +316,23 @@ func (e *Engine) VerifyRepo(ctx context.Context, repoRoot string) (verify.Result
 		return verify.Result{}, err
 	}
 	return verify.Run(ctx, root, e.cfg.VerifyTimeout), nil
+}
+
+// openWorkspace 按需复用或新建工作区，第二个返回值表示「是否接上了上一次的现场」。
+//
+// 复用失败不报错，而是回落到新建：续跑的工作区可能已经被 sweep 清掉，
+// 或者被人工删了。这时候从 HEAD 重来一遍远好过让用户收到一个他处理不了的
+// 错误——代价只是多花一轮的时间，而报错意味着这次续跑彻底作废。
+func (e *Engine) openWorkspace(ctx context.Context, repoRoot string, opts Options) (*workspace.Workspace, bool, error) {
+	if opts.ResumeDir != "" {
+		ws, err := workspace.Resume(ctx, repoRoot, opts.ResumeDir)
+		if err == nil {
+			return ws, true, nil
+		}
+		log.Printf("复用工作区失败，改为从 HEAD 重新开始: %v", err)
+	}
+	ws, err := workspace.OpenID(ctx, repoRoot, opts.WorkID)
+	return ws, false, err
 }
 
 // buildAgent 现场组装 eino ADK agent。

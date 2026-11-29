@@ -97,6 +97,11 @@ func runFix(ctx context.Context, fixer *runner.Fixer, args []string) int {
 		fmt.Printf("状态：未通过（卡在 %s 阶段）\n", rep.Verify.Stage)
 	}
 	fmt.Printf("轮次：%d    耗时：%s\n", rep.Steps, rep.Elapsed.Round(100e6))
+	// 基线一并打出来：有了它这份 diff 才是可核对的——apply 之前先看
+	// 一眼当前 HEAD 对不对得上，比事后对着冲突猜要省事得多。
+	if rep.BaseCommit != "" {
+		fmt.Printf("基线：%s\n", shortSHA(rep.BaseCommit))
+	}
 	printQuality(rep)
 
 	if rep.Summary != "" {
@@ -110,6 +115,13 @@ func runFix(ctx context.Context, fixer *runner.Fixer, args []string) int {
 	} else {
 		fmt.Println("\n── 改动 ─────────────────────────────")
 		fmt.Println(rep.Diff)
+	}
+
+	// 补丁只有能打回仓库才算闭环。CLI 不替用户做这个动作（改哪个分支、
+	// 要不要提交都是人的决定），但至少要说清下一步怎么走。
+	if rep.OK && strings.TrimSpace(rep.Diff) != "" {
+		fmt.Fprintf(os.Stderr, "\n应用补丁：git apply --ignore-whitespace <文件>（先确认 HEAD 仍是 %s）\n",
+			shortSHA(rep.BaseCommit))
 	}
 
 	if !rep.OK && rep.Verify.Output != "" {
@@ -139,6 +151,14 @@ func runVerify(ctx context.Context, fixer *runner.Fixer, args []string) int {
 	}
 	fmt.Printf("未通过：卡在 %s（%s）\n%s\n", res.Stage, res.Elapsed.Round(100e6), res.Output)
 	return 1
+}
+
+// shortSHA 取提交号前 8 位：既够区分，也能一眼读完。
+func shortSHA(s string) string {
+	if len(s) > 8 {
+		return s[:8]
+	}
+	return s
 }
 
 // printQuality 打印「这次通过有多硬、花了多少钱」。

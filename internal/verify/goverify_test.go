@@ -73,6 +73,36 @@ func TestRunAcceptsLibraryOnlyModule(t *testing.T) {
 	}
 }
 
+// TestRunLeavesNoBinaryInRepo 锁住一个语义：验证不能污染被测仓库。
+//
+// /verify 直接跑在用户原仓库上，所以 build 的产物必须落到临时目录。
+// 早先不带 -o 的写法会把 main 包的可执行文件写到仓库根目录，
+// 验证一次就污染一次，而且这些文件不在 .gitignore 里时会直接进 diff。
+func TestRunLeavesNoBinaryInRepo(t *testing.T) {
+	dir := t.TempDir()
+	writeModule(t, dir, "package main\n\nfunc main() {}\n")
+
+	res := Run(context.Background(), dir, 120*time.Second)
+	if !res.OK {
+		t.Fatalf("干净模块应通过，实际失败于 %s: %s", res.Stage, res.Output)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		switch e.Name() {
+		case "go.mod", "main.go":
+		default:
+			t.Fatalf("验证后仓库里不该多出文件，发现 %s", e.Name())
+		}
+	}
+}
+
 // TestRunCountsTests 确认「到底跑了几个用例」被如实统计。
 //
 // 这个数字没有替代品：成功率统计里，「跑了两百条断言才过」和

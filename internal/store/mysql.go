@@ -90,7 +90,7 @@ func (m *MySQL) CreateTask(ctx context.Context, t *Task) error {
 // 那样就永远清不掉 error / diff（任务从失败重跑成功时必须能清空）。
 func (m *MySQL) UpdateTask(ctx context.Context, t *Task) error {
 	res := m.db.WithContext(ctx).Model(t).
-		Select("status", "stage", "ok", "steps", "elapsed_ms", "model", "summary", "diff", "error",
+		Select("status", "stage", "ok", "steps", "elapsed_ms", "model", "summary", "diff", "base_commit", "resumed", "error",
 			"updated_at",
 			"tests_run", "changed_files", "changed_lines",
 			"prompt_tokens", "completion_tokens", "total_tokens", "cost_micros").
@@ -166,6 +166,22 @@ func (m *MySQL) CountInflight(ctx context.Context, caller string) (int, error) {
 		Count(&n).Error
 	if err != nil {
 		return 0, fmt.Errorf("统计调用方在跑任务数失败: %w", err)
+	}
+	return int(n), nil
+}
+
+// CountActiveRetries 实现 Store。
+func (m *MySQL) CountActiveRetries(ctx context.Context, retryOf string) (int, error) {
+	if retryOf == "" {
+		return 0, nil
+	}
+	var n int64
+	err := m.db.WithContext(ctx).Model(&Task{}).
+		Where("retry_of = ?", retryOf).
+		Where("status IN ?", []string{string(StatusPending), string(StatusRunning)}).
+		Count(&n).Error
+	if err != nil {
+		return 0, fmt.Errorf("统计修复链在跑任务数失败: %w", err)
 	}
 	return int(n), nil
 }

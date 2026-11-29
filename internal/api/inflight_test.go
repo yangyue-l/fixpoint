@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/liu/codebug/internal/config"
@@ -73,6 +76,51 @@ func TestInflightCapIsolation(t *testing.T) {
 	}
 	if w := do(srv, "POST", "/api/v1/tasks", body, b); w.Code != http.StatusAccepted {
 		t.Fatalf("svc-b 不该被 svc-a 连坐，实际 %d", w.Code)
+	}
+}
+
+// TestInflightCapUnderConcurrency 确认并发提交时配额不会被击穿。
+//
+// 单线程的用例永远测不出这里的问题：配额检查如果只把「查计数」包进锁、
+// 让「落库」留在锁外，N 个并发请求会同时读到 0，于是全部通过。
+// 必须真并发打开这个窗口，才能证明锁确实覆盖到了落库那一步。
+func TestInflightCapUnderConcurrency(t *testing.T) {
+	srv := newAuthServer(t, "svc-a:secret-a", config.Config{
+		RateLimitRPM: 10000, TaskRateLimitRPM: 10000, MaxInflightPerCaller: 1,
+	})
+	// 复用同一个 Router：每次调用都新建会绕开 gin 里共享的东西，
+	// 虽然本用例只依赖锁，但保持和真实服务一致的调用形态更可信。
+	router := srv.Router()
+	body := `{"repo":"D:/tmp/x","problem":"边界错"}`
+
+	const reqs = 8
+	codes := make([]int, reqs)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < reqs; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start // 尽量让所有请求挤在同一瞬间
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Authorization", "Bearer secret-a")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			codes[i] = w.Code
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	accepted := 0
+	for _, c := range codes {
+		if c == http.StatusAccepted {
+			accepted++
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("上限为 1 时 %d 个并发请求应只接受 1 个，实际 %d（codes=%v）", reqs, accepted, codes)
 	}
 }
 

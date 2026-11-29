@@ -6,7 +6,9 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -26,6 +28,7 @@ import (
 	"github.com/liu/codebug/internal/queue"
 	"github.com/liu/codebug/internal/ratelimit"
 	"github.com/liu/codebug/internal/store"
+	"github.com/liu/codebug/internal/workspace"
 )
 
 // newID 生成任务 ID。
@@ -163,6 +166,10 @@ func (s *Server) Router() *gin.Engine {
 		v1.GET("/tasks/:id", s.getTask)
 		v1.GET("/tasks/:id/steps", s.listSteps)
 		v1.GET("/tasks/:id/events", s.streamEvents)
+		// 补丁的两种交付方式：下载走 GET（可直接 curl），回收走 POST（有副作用）
+		v1.GET("/tasks/:id/patch", s.downloadPatch)
+		v1.POST("/tasks/:id/apply", s.applyPatch)
+		v1.POST("/tasks/:id/retry", s.retryTask)
 		v1.POST("/tasks/:id/cancel", s.cancelTask)
 		v1.POST("/verify", s.verifyRepo)
 		v1.DELETE("/cases/:id", s.deleteCase)
@@ -228,13 +235,6 @@ func (s *Server) createTask(c *gin.Context) {
 
 	// 按调用方的并发上限：数的是「还没跑完的任务」，不是请求速率。
 	// 这两者是不同的约束——限流管住入口速度，这里管住同时在跑的量。
-	if caller != "" && s.cfg.MaxInflightPerCaller > 0 {
-		if resp, ok := s.admit(c, caller); !ok {
-			c.JSON(resp.code, resp.body)
-			return
-		}
-	}
-
 	task := &store.Task{
 		ID:       newID(),
 		RepoPath: req.Repo,
@@ -244,7 +244,7 @@ func (s *Server) createTask(c *gin.Context) {
 		Model:    s.cfg.Model,
 		Caller:   caller,
 	}
-	s.submit(c, task, queue.Job{
+	s.submitWithQuota(c, caller, task, queue.Job{
 		TaskID:        task.ID,
 		Repo:          req.Repo,
 		Problem:       req.Problem,
@@ -288,47 +288,47 @@ func (s *Server) submit(c *gin.Context, task *store.Task, job queue.Job) {
 	})
 }
 
-// admit 检查调用方是否还能再提交一个任务。
+// submitWithQuota 在并发配额内完成「查计数 → 落库 → 投递」。
 //
-// 「查计数 + 建任务」不是原子的：并发提交时两个请求都会读到 limit-1，双双通过。
-// 所以用一把短命的分布式锁把这段包起来——复用仓库锁那套基础设施，
-// 不必为此引入事务或额外的计数表。
+// 锁必须包住落库，不能只包住查计数：只查不建的话，锁一放两个并发请求
+// 就会读到同一个 limit-1，双双通过——锁白加了，配额形同虚设。
 //
-// 锁拿不到时放行并告警：和限流器一样的取舍，可用性优先。
-func (s *Server) admit(c *gin.Context, caller string) (errResp, bool) {
+// 锁拿不到、或计数查询失败时放行并告警：和限流器一样的取舍，可用性优先。
+// 代价是故障期间配额可能被短暂超出，这一点如实留在日志里。
+func (s *Server) submitWithQuota(c *gin.Context, caller string, task *store.Task, job queue.Job) {
+	if caller == "" || s.cfg.MaxInflightPerCaller <= 0 {
+		s.submit(c, task, job)
+		return
+	}
+
 	ctx := c.Request.Context()
 	limit := s.cfg.MaxInflightPerCaller
 
 	h, err := s.locker.AcquireWait(ctx, "admit:"+caller, 5*time.Second, 2*time.Second)
 	if err != nil {
 		log.Printf("并发配额检查拿不到锁，本次放行: %v", err)
-		return errResp{}, true
+		s.submit(c, task, job)
+		return
 	}
 	defer func() { _ = h.Release(context.Background()) }()
 
 	n, err := s.store.CountInflight(ctx, caller)
 	if err != nil {
 		log.Printf("统计在跑任务数失败，本次放行: %v", err)
-		return errResp{}, true
+		s.submit(c, task, job)
+		return
 	}
 	if n >= limit {
-		return errResp{
-			code: http.StatusTooManyRequests,
-			body: gin.H{
-				"error":          "该调用方在跑的任务数已达上限",
-				"inflight":       n,
-				"max":            limit,
-				"retry_after_ms": 5000,
-			},
-		}, false
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error":          "该调用方在跑的任务数已达上限",
+			"inflight":       n,
+			"max":            limit,
+			"retry_after_ms": 5000,
+		})
+		return
 	}
-	return errResp{}, true
-}
 
-// errResp 是拒绝提交时的响应。
-type errResp struct {
-	code int
-	body gin.H
+	s.submit(c, task, job)
 }
 
 func (s *Server) getTask(c *gin.Context) {
@@ -393,6 +393,127 @@ func (s *Server) cancelTask(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"id": id, "status": task.Status})
 }
 
+type retryReq struct {
+	// Hint 是用户看完上次失败后的补充说明。它会拼进新任务的问题描述，
+	// 因此也一并落库、一并进下一轮的 prompt。
+	Hint string `json:"hint"`
+}
+
+// retryTask 用同一份问题描述再跑一次，接上一次失败留下的工作区。
+//
+// 为什么不把原任务重置回 pending：
+//  1. 原任务的轮数、耗时、token、结论都要保留——「第几次才修好」是判断
+//     提示词好坏的唯一依据，覆盖写会让它彻底消失；
+//  2. 重置要求状态机允许 failed → pending，而那个反向迁移会被所有
+//     「终态不可变」的假设推翻（幂等检查、取消幂等、SSE 收尾都依赖它）。
+//
+// 所以这里新建一条任务，用 retry_of 指向这条修复链的第一次尝试：
+// 整条链共用一个工作区，失败现场接得上，统计也能按链聚合。
+func (s *Server) retryTask(c *gin.Context) {
+	ctx := c.Request.Context()
+	src, err := s.store.GetTask(ctx, c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "任务不存在"})
+		return
+	}
+	if src.KindOrFix() != store.TaskKindFix {
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "只有修复任务可以续跑",
+			"kind":  src.KindOrFix(),
+		})
+		return
+	}
+	// 只有失败的任务值得续跑：succeeded 已有结论，还在跑的轮不到，
+	// canceled 是用户主动放弃的决定——替他「续上」等于不尊重那个决定。
+	if src.Status != store.StatusFailed {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":  "只有失败的任务可以续跑",
+			"status": src.Status,
+		})
+		return
+	}
+
+	var req retryReq
+	// body 可以省略；但写了就必须是合法 JSON，否则静默忽略会让人以为
+	// 补充说明生效了，下一轮却看不到它。
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求体不是合法 JSON"})
+		return
+	}
+
+	problem := src.Problem
+	if h := strings.TrimSpace(req.Hint); h != "" {
+		problem += "\n\n## 补充说明\n" + h
+	}
+
+	// 链的第一次尝试才是工作区的命名依据；在第一次尝试上重试就指向自己。
+	root := src.RetryOf
+	if root == "" {
+		root = src.ID
+	}
+
+	// 幂等：同一条链同时只允许一个尝试在跑。
+	//
+	// 连点两次、客户端重试，会各建一条任务、各花一份 token，而它们读的是
+	// 同一个工作区——后一份几乎必然是在前一份没跑完的中间状态上动手。
+	// 「查 + 建」必须包在同一把锁里，否则两个并发请求会同时读到「没有在跑的」，
+	// 双双通过，和并发配额那次是同一类错误。
+	unlock := s.lockRetryChain(ctx, root)
+	defer unlock()
+
+	if n, err := s.store.CountActiveRetries(ctx, root); err != nil {
+		// 查不到就放行：和并发配额一样的取舍，可用性优先。
+		log.Printf("统计修复链在跑任务数失败，本次放行: %v", err)
+	} else if n > 0 {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":    "这条修复链上还有任务在跑，等它结束再续跑",
+			"retry_of": root,
+			"active":   n,
+		})
+		return
+	}
+
+	caller := ""
+	if key, ok := identityFrom(c); ok {
+		caller = key.Name
+	}
+
+	task := &store.Task{
+		ID:       newID(),
+		RepoPath: src.RepoPath,
+		Problem:  problem,
+		Kind:     store.TaskKindFix,
+		Status:   store.StatusPending,
+		Model:    s.cfg.Model,
+		Caller:   caller,
+		RetryOf:  root,
+	}
+	// 原任务的轮数上限与「允许改测试」没有落库，这里统一走默认值：
+	// 续跑从严（默认不许改测试、默认轮数），比猜一个宽松的值安全。
+	s.submitWithQuota(c, caller, task, queue.Job{
+		TaskID:      task.ID,
+		Repo:        src.RepoPath,
+		Problem:     problem,
+		TraceParent: traceParentFrom(c),
+	})
+}
+
+// lockRetryChain 用一把按链名的短锁把「查在跑 + 建任务」包起来。
+//
+// 与仓库锁、并发配额锁的前缀分开（`retry:`），三者的加锁顺序固定为
+// 「链锁 → 配额锁 → 仓库锁」，不会互相等成环。
+//
+// 锁拿不到时放行：续跑是低频操作，宁可偶尔多跑一次，
+// 也不该因为锁服务抖一下就让用户点不动按钮。
+func (s *Server) lockRetryChain(ctx context.Context, root string) func() {
+	h, err := s.locker.AcquireWait(ctx, "retry:"+root, 5*time.Second, 2*time.Second)
+	if err != nil {
+		log.Printf("续跑幂等检查拿不到锁，本次放行: %v", err)
+		return func() {}
+	}
+	return func() { _ = h.Release(context.Background()) }
+}
+
 func (s *Server) listTasks(c *gin.Context) {
 	tasks, err := s.store.ListTasks(c.Request.Context(), 50)
 	if err != nil {
@@ -409,6 +530,124 @@ func (s *Server) listSteps(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": steps})
+}
+
+// downloadPatch 把任务产出的补丁作为文件返回。
+//
+// 为什么要有这个接口：在此之前，补丁只能从任务详情的 JSON 里抠出来，
+// 中间还要处理转义；而「拿到一个能直接 git apply 的文件」是这条链路上
+// 最朴素的诉求。
+func (s *Server) downloadPatch(c *gin.Context) {
+	task, err := s.store.GetTask(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "任务不存在"})
+		return
+	}
+	// 跑一半的 diff 只是中间快照，拿它去 apply 只会得到一堆冲突
+	if !terminal(task.Status) {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":  "任务尚未结束，暂无可用补丁",
+			"status": task.Status,
+		})
+		return
+	}
+	if strings.TrimSpace(task.Diff) == "" {
+		c.JSON(http.StatusNotFound, gin.H{
+			"error":  "该任务没有产生补丁",
+			"status": task.Status,
+		})
+		return
+	}
+
+	c.Header("Content-Type", "text/x-patch; charset=utf-8")
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.patch"`, task.ID))
+	c.String(http.StatusOK, task.Diff)
+}
+
+// applyPatch 把一个已通过验证的补丁打回原仓库。
+//
+// 这是「自动修复」闭环的最后一步。在这之前系统产出的是 diff 文本，
+// 用户还得自己 git apply——而 apply 恰恰是最容易失败的一步：
+// CRLF、基线漂移、目录被移动，任何一样都会让人卡住。
+//
+// 四道闸门，缺一不可：
+//  1. 只接受 succeeded：失败任务的 diff 是没通过验证的半成品，
+//     把它打进仓库等于绕过了整个验证环节；
+//  2. 必须持仓库锁，和修复任务共用同一把——否则会和正在跑的 agent 撞车；
+//  3. 当前 HEAD 必须等于补丁基线，否则补丁会打在错误的内容上，
+//     成功应用也可能是一次静默损坏；
+//  4. 只打回任务自己的仓库。补丁属于哪个仓库是任务自己的属性，
+//     不收调用方指定，少一个能打错的地方。
+func (s *Server) applyPatch(c *gin.Context) {
+	ctx := c.Request.Context()
+	task, err := s.store.GetTask(ctx, c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "任务不存在"})
+		return
+	}
+	if task.Status != store.StatusSucceeded {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":  "只有验证通过的任务才能应用补丁",
+			"status": task.Status,
+		})
+		return
+	}
+	if strings.TrimSpace(task.Diff) == "" {
+		c.JSON(http.StatusConflict, gin.H{"error": "该任务没有产生补丁"})
+		return
+	}
+	if task.BaseCommit == "" {
+		// 基线是后来才采集的，历史任务补不回来。这里如实拒绝，
+		// 而不是「没有基线就直接 apply」——那正好放弃了唯一的安全检查。
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "该任务没有记录基线提交（早于基线采集），无法确认补丁是否错位，请重新提交修复任务",
+		})
+		return
+	}
+
+	name, err := coord.RepoName(task.RepoPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	h, err := s.locker.AcquireWait(ctx, name, s.cfg.RepoLockTTL, s.cfg.RepoLockWait)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error":  "仓库正忙，稍后重试",
+			"detail": err.Error(),
+		})
+		return
+	}
+	defer func() { _ = h.Release(context.Background()) }()
+
+	head, err := workspace.Head(ctx, task.RepoPath)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "读取仓库基线失败", "detail": err.Error()})
+		return
+	}
+	if head != task.BaseCommit {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":    "仓库已变更，补丁不再基于当前 HEAD；直接应用会造成错位，请重新提交修复任务",
+			"expected": task.BaseCommit,
+			"actual":   head,
+		})
+		return
+	}
+
+	res, err := workspace.ApplyPatch(ctx, task.RepoPath, task.Diff)
+	if err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "应用补丁失败", "detail": err.Error()})
+		return
+	}
+
+	log.Printf("任务 %s 的补丁已应用到 %s（%d 个文件）", task.ID, task.RepoPath, res.Files)
+	c.JSON(http.StatusOK, gin.H{
+		"applied":     true,
+		"id":          task.ID,
+		"repo":        task.RepoPath,
+		"base_commit": head,
+		"files":       res.Files,
+	})
 }
 
 // deleteCase 下架一条案例。
@@ -470,13 +709,6 @@ func (s *Server) verifyRepo(c *gin.Context) {
 	if key, ok := identityFrom(c); ok {
 		caller = key.Name
 	}
-	// 验证和修复抢的是同一批 worker，所以同样要过并发配额
-	if caller != "" && s.cfg.MaxInflightPerCaller > 0 {
-		if resp, ok := s.admit(c, caller); !ok {
-			c.JSON(resp.code, resp.body)
-			return
-		}
-	}
 
 	task := &store.Task{
 		ID:       newID(),
@@ -486,5 +718,6 @@ func (s *Server) verifyRepo(c *gin.Context) {
 		Model:    s.cfg.Model,
 		Caller:   caller,
 	}
-	s.submit(c, task, queue.Job{TaskID: task.ID, Repo: req.Repo})
+	// 验证和修复抢的是同一批 worker，所以同样要过并发配额
+	s.submitWithQuota(c, caller, task, queue.Job{TaskID: task.ID, Repo: req.Repo})
 }

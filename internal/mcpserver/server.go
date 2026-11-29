@@ -49,7 +49,10 @@ type FixOutput struct {
 	Steps   int    `json:"steps"`
 	Summary string `json:"summary"`
 	Diff    string `json:"diff"`
-	Elapsed string `json:"elapsed"`
+	// BaseCommit 让客户端能把 diff 和自己的仓库对一下基线，
+	// 而不是盲 apply 之后才发现上下文对不上。
+	BaseCommit string `json:"base_commit,omitempty"`
+	Elapsed    string `json:"elapsed"`
 }
 
 // VerifyInput 是 verify_repo 的入参。
@@ -111,12 +114,13 @@ func handleFixBug(ctx context.Context, f Fixer, in FixInput) (*mcp.CallToolResul
 	// 注意：修复失败不算工具调用错误，要作为正常结果返回，
 	// 让模型读到「为什么没修好」再决定下一步，而不是让整个调用报错。
 	return nil, FixOutput{
-		OK:      rep.OK,
-		Stage:   rep.Verify.Stage,
-		Steps:   rep.Steps,
-		Summary: rep.Summary,
-		Diff:    clip(rep.Diff, maxDiffOutput),
-		Elapsed: rep.Elapsed.Round(time.Millisecond).String(),
+		OK:         rep.OK,
+		Stage:      rep.Verify.Stage,
+		Steps:      rep.Steps,
+		Summary:    rep.Summary,
+		Diff:       clip(rep.Diff, maxDiffOutput),
+		BaseCommit: rep.BaseCommit,
+		Elapsed:    rep.Elapsed.Round(time.Millisecond).String(),
 	}, nil
 }
 

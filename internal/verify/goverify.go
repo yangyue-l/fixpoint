@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -33,24 +34,43 @@ type Result struct {
 type stage struct {
 	name string
 	args []string
+	// ignore 是「这段输出不算失败」的模式串。
+	//
+	// 目前只用于纯库模块：`go build -o <目录> ./...` 在没有 main 包时会报
+	// "no main packages to build"，但这不是编译失败——所有包都已经被
+	// 完整地类型检查过了，只是没有二进制可产出。把它判成失败，等于
+	// 让绝大多数纯库项目（包括本项目的评估用例）一律验证不通过。
+	ignore string
 }
+
+// noMainPackages 是纯库模块在 build 阶段的固定报错。
+const noMainPackages = "no main packages to build"
 
 // Run 依次执行 build → vet → test，遇到第一个失败即停止。
 // 早停是有意的：build 都不过的情况下跑 test 只会产生更多噪音。
 //
-// 这里刻意不给 build 加 -o：早先为了让 main 包的二进制不落在工作区，
-// 用了 `go build -o <临时目录> ./...`，结果纯库模块会直接报
-// "no main packages to build"——把一个完全正常的仓库判成编译失败。
-// 现在交给 diff 的二进制过滤去兜（补丁里本来就不收二进制），
-// 临时 worktree 里多一个可执行文件没有任何害处。
+// build 的产物落到临时目录，不落在被测仓库里。这一点对两个调用方都重要：
+//   - /verify 直接跑在用户的原仓库上，`go build ./...` 会在仓库根留下
+//     一堆 .exe，等于验证一次污染一次；
+//   - 修复流程跑在 worktree 上，产物会混进 diff 与改动规模统计。
 func Run(ctx context.Context, dir string, timeout time.Duration) Result {
 	start := time.Now()
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	outDir, err := os.MkdirTemp("", "codebug-build-")
+	if err != nil {
+		return Result{
+			Stage:   "build",
+			Output:  "创建编译输出目录失败: " + err.Error(),
+			Elapsed: time.Since(start),
+		}
+	}
+	defer func() { _ = os.RemoveAll(outDir) }()
+
 	stages := []stage{
-		{"build", []string{"build", "./..."}},
-		{"vet", []string{"vet", "./..."}},
+		{name: "build", args: []string{"build", "-o", outDir, "./..."}, ignore: noMainPackages},
+		{name: "vet", args: []string{"vet", "./..."}},
 	}
 	for _, s := range stages {
 		if res, done := runStage(cctx, dir, s, start); done {
@@ -77,6 +97,10 @@ func runStage(ctx context.Context, dir string, s stage, start time.Time) (Result
 		}, true
 	}
 	if err != nil {
+		// 纯库模块没有二进制可产出，但包已经编译过了，不算失败
+		if s.ignore != "" && strings.Contains(body, s.ignore) {
+			return Result{}, false
+		}
 		return Result{
 			OK:      false,
 			Stage:   s.name,

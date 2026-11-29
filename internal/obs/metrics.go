@@ -7,6 +7,7 @@
 // 为什么单独成包：现在有两个进程要暴露指标——API 实例（HTTP 指标）和
 // worker（任务指标）。指标定义留在 api 包里的话，worker 要么复制一份，
 // 要么干脆没有。
+
 package obs
 
 import (

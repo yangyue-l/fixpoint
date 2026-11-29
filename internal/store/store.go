@@ -52,11 +52,28 @@ type Task struct {
 	Model     string `json:"model" gorm:"column:model;size:64"`
 	Summary   string `json:"summary" gorm:"column:summary;type:text"`
 	Diff      string `json:"diff" gorm:"column:diff;type:mediumtext"`
-	Error     string `json:"error" gorm:"column:error;type:text"`
+	// BaseCommit 是这份补丁所基于的提交（worktree 创建时的 HEAD）。
+	//
+	// 没有它，diff 只是一段无法定位的文本：既判断不了「现在还能不能 apply」，
+	// 也说不清改动发生在哪个版本之上。验证类任务不建 worktree，此列为空——
+	// 空串一律解释为「未采集」，不要当成某个真实的提交。
+	BaseCommit string `json:"base_commit" gorm:"column:base_commit;size:40"`
+	Error      string `json:"error" gorm:"column:error;type:text"`
 	// Caller 是调用方名字（API Key 的 name 段），用于并发配额与日志标识。
 	// 换密钥时名字不变，所以配额不会被重置；为空表示未启用鉴权时提交的任务，
 	// 这类任务不参与并发配额计算。
-	Caller    string    `json:"caller" gorm:"column:api_key;size:64"`
+	Caller string `json:"caller" gorm:"column:api_key;size:64"`
+	// RetryOf 指向这条修复链上的第一次尝试；空表示本次就是第一次。
+	//
+	// 指向「第一次」而不是「上一次」是有意的：整条链上的所有尝试因此可以
+	// 用同一个值聚合，worktree 也按它命名 —— 续跑接的是同一份工作区，
+	// 而不是每次都从 HEAD 重开一个。链式依赖（A→B→C 各指上一级）会让
+	// 「这条链一共试了几次」变成一次递归查询，得不偿失。
+	RetryOf string `json:"retry_of" gorm:"column:retry_of;size:36"`
+	// Resumed 表示这次真的复用了上一次失败留下的工作区。
+	// RetryOf 非空而它为 false，说明续跑退化了——现场已被清理，等于从头重跑。
+	// 这个区分必须留下来：否则「保留现场」这套机制即使一直没生效也看不出来。
+	Resumed   bool      `json:"resumed" gorm:"column:resumed"`
 	CreatedAt time.Time `json:"created_at" gorm:"column:created_at;autoCreateTime"`
 	UpdatedAt time.Time `json:"updated_at" gorm:"column:updated_at;autoUpdateTime"`
 
@@ -144,6 +161,12 @@ type Store interface {
 	// CountInflight 统计某调用方还没跑完的任务数（pending + running）。
 	// 用于「按调用方的并发上限」：状态一变计数自动下降，不需要显式增减。
 	CountInflight(ctx context.Context, caller string) (int, error)
+	// CountActiveRetries 统计某条修复链上还在跑的任务数（pending + running）。
+	//
+	// 用于续跑幂等：同一条链同时只允许一个尝试在跑。否则手抖点两次、
+	// 客户端重试，就会各建一条任务、各花一份 token，而它们读的是同一个工作区，
+	// 后一份几乎必然是在前一份没跑完的中间状态上动手。
+	CountActiveRetries(ctx context.Context, retryOf string) (int, error)
 	Stats(ctx context.Context) (*Stats, error)
 	Close() error
 }

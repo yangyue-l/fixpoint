@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/liu/codebug/internal/api"
@@ -38,7 +39,9 @@ func main() {
 		log.Fatal("未设置 OPENAI_API_KEY，无法调用模型")
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// 同时监听 SIGTERM：容器编排与 systemd 停实例发的都是它，只监听 Ctrl+C
+	// 会让进程被直接打死，下面的 Shutdown 与 Close 一条都执行不到。
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	a, err := app.Build(ctx, cfg)
