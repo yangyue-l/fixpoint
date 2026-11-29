@@ -84,7 +84,7 @@ code_review/
     │
     ├── queue/                   任务派发
     │   ├── queue.go             Queue 接口与 Job（含 TraceParent、MaxIterations）
-    │   ├── amqp.go              RabbitMQ：quorum 队列 + 死信 + prefetch 当并发闸门
+    │   ├── amqp.go              RabbitMQ：quorum 队列 + 死信 + prefetch 当并发闸门 + 发布确认
     │   └── local.go             进程内队列（重启丢在跑的任务）
     │
     ├── broker/                  跨实例事件广播

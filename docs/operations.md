@@ -111,6 +111,10 @@ API 实例（`:8787/metrics`）与 worker（`WORKER_METRICS_ADDR`，如 `:19091`
 2. 有没有 worker 在消费：worker 日志应有「开始消费任务队列」
 3. RabbitMQ 管理台（`:15672`）看 `codebug.tasks` 的 Ready 数。有 Ready 但没消费者 → worker 挂了
 4. 队列堆积但 worker 活着 → `prefetch`（`MAX_WORKERS`）太小，或所有 worker 都在等仓库锁
+5. 提交接口返回 503、任务被置 `failed`（`error` 写着「任务投递失败」）→ 投递这一步就不通了。
+   投递会等 broker 确认，所以拿到 503 意味着这条消息**确实没落盘**，不是「发出去了但没人接」。
+   发布通道会自己重建一次；日志里出现「发布连接断开（…），下次投递时重建」说明已经自愈，
+   连续 503 才需要查 RabbitMQ 本身
 
 ### 任务卡在 `running`
 

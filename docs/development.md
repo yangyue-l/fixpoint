@@ -83,7 +83,8 @@ s.submit(c, task, queue.Job{TaskID: task.ID, ..., TraceParent: traceParentFrom(c
 ```
 
 `submit` 负责：落库 → 投递 → 202；投递失败会把任务落成 `failed` 并返回 503
-（不这么做任务会永远停在 pending）。
+（不这么做任务会永远停在 pending）。投递是**等确认**的，返回 202 就代表消息已经被
+broker 收下——别把这里改回「发出去就算成功」，那样 pending 会以另一种方式卡住。
 
 新端点记得四件事：
 
