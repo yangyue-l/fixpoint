@@ -228,3 +228,132 @@ func TestIntegrationMode(t *testing.T) {
 		t.Fatalf("Mode() = %q", got)
 	}
 }
+
+// TestIntegrationPublishConfirmEnabled 锁住「投递要等 broker 确认」这个不变量。
+//
+// 没开确认模式时 PublishWithDeferredConfirm 返回 nil，只发不等的实现也能编译通过、
+// 跑起来一切正常——直到 broker 半死那天，消息悄悄丢掉而调用方以为排上了。
+func TestIntegrationPublishConfirmEnabled(t *testing.T) {
+	q, name := newTestQueue(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	ch, err := q.publisher()
+	if err != nil {
+		t.Fatalf("获取发布通道失败: %v", err)
+	}
+	dc, err := ch.PublishWithDeferredConfirmWithContext(ctx, "", name, false, false, amqp.Publishing{
+		ContentType:  "application/json",
+		DeliveryMode: amqp.Persistent,
+		Body:         []byte(`{"task_id":"itest-confirm"}`),
+	})
+	if err != nil {
+		t.Fatalf("投递失败: %v", err)
+	}
+	if dc == nil {
+		t.Fatal("发布通道没有开启确认模式，投递成功与否无从判断")
+	}
+	if _, err := dc.WaitContext(ctx); err != nil {
+		t.Fatalf("等待 broker 确认失败: %v", err)
+	}
+	if !dc.Acked() {
+		t.Fatal("broker 没有确认这条消息")
+	}
+}
+
+// TestIntegrationPublishRecoversFromDeadChannel 是发布端自愈的回归测试：
+// 通道废掉后必须重建再投，而不是把这个实例的投递能力永久打死。
+//
+// 之前的实现里 dropPublisher 之后没有任何重建路径，一次投递失败就只剩
+// 「队列已关闭」，所有提交接口一起 503，直到重启进程。
+func TestIntegrationPublishRecoversFromDeadChannel(t *testing.T) {
+	q, _ := newTestQueue(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	prefix := time.Now().Format("150405.000000")
+	if err := q.Publish(ctx, Job{TaskID: "itest-before-" + prefix}); err != nil {
+		t.Fatalf("首次投递失败: %v", err)
+	}
+
+	// 模拟 broker 踢掉通道：channel 关了但连接对象还在，
+	// Publish 会报 channel is not open，走的正是「重试一次」那条路径。
+	q.mu.Lock()
+	dead := q.pub
+	q.mu.Unlock()
+	_ = dead.Close()
+
+	if err := q.Publish(ctx, Job{TaskID: "itest-after-" + prefix}); err != nil {
+		t.Fatalf("通道失效后投递没有自愈: %v", err)
+	}
+
+	q.mu.Lock()
+	rebuilt := q.pub != nil && q.pub != dead
+	q.mu.Unlock()
+	if !rebuilt {
+		t.Fatal("通道失效后没有重建，后续投递会一直失败")
+	}
+}
+
+// TestIntegrationPublishRecoversFromDeadConnection 覆盖整条连接被断的情况：
+// watchClose 收到通知后清空发布端，下一次投递重建连接，并且消息真的进队列。
+func TestIntegrationPublishRecoversFromDeadConnection(t *testing.T) {
+	url := amqpURL(t)
+	q, name := newTestQueue(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	q.mu.Lock()
+	conn := q.conn
+	q.mu.Unlock()
+	_ = conn.Close()
+
+	// 等 watchClose 异步回调把发布端清空
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		q.mu.Lock()
+		alive := q.pub != nil
+		q.mu.Unlock()
+		if !alive || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	q.mu.Lock()
+	cleared := q.pub == nil && q.conn == nil
+	q.mu.Unlock()
+	if !cleared {
+		t.Fatal("连接断开后发布端没被清空，watchClose 没生效")
+	}
+
+	taskID := "itest-reborn-" + time.Now().Format("150405.000000")
+	if err := q.Publish(ctx, Job{TaskID: taskID, Repo: "D:/x", Problem: "y"}); err != nil {
+		t.Fatalf("连接断开后投递没有自愈: %v", err)
+	}
+
+	// 不只看返回值，确认消息真的落在队列里
+	conn2, err := amqp.Dial(url)
+	if err != nil {
+		t.Fatalf("连接失败: %v", err)
+	}
+	defer func() { _ = conn2.Close() }()
+	ch2, err := conn2.Channel()
+	if err != nil {
+		t.Fatalf("建通道失败: %v", err)
+	}
+	waitFor := time.Now().Add(5 * time.Second)
+	for {
+		info, err := ch2.QueueInspect(name)
+		if err != nil {
+			t.Fatalf("查询队列失败: %v", err)
+		}
+		if info.Messages >= 1 {
+			break
+		}
+		if time.Now().After(waitFor) {
+			t.Fatal("自愈后投递返回 nil，但队列里没有这条消息")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
