@@ -14,6 +14,8 @@ import (
 	"context"
 	"strings"
 	"time"
+
+	"github.com/liu/codebug/internal/textutil"
 )
 
 // 单字段截断上限。案例是「提示」，不是「备份」——
@@ -114,10 +116,5 @@ func truncate(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	// 从 max 往回找第一个 UTF-8 起始字节
-	cut := max
-	for cut > 0 && (s[cut]&0xC0) == 0x80 {
-		cut--
-	}
-	return strings.TrimSpace(s[:cut]) + "\n…（已截断）"
+	return strings.TrimSpace(textutil.Cut(s, max)) + "\n…（已截断）"
 }

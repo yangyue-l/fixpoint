@@ -57,11 +57,11 @@ code_review/
     │   └── local.go             进程内降级（实际额度 = 配额 × 实例数）
     │
     ├── runner/                  执行层：任务从哪来、跑完怎么写回去
-    │   ├── runner.go            消费队列、取消监听、终态落库、续跑 prompt、案例定期清理（保留期 + 条数上限）
+    │   ├── runner.go            消费队列、取消监听、终态落库（失败重试）、续跑 prompt、案例定期清理
     │   └── fixer.go             三入口共用内核：抢仓库锁 → 复核任务 → 召回案例 → 跑引擎 → 存案例
     │
     ├── agent/                   模型侧
-    │   ├── engine.go            eino ADK 组装、ReAct 循环、token 累计、结果可信度判定（judge）、工作区复用与失败保留
+    │   ├── engine.go            eino ADK 组装、ReAct 循环、token 累计与 usage 未知标记、结果可信度判定（judge）、工作区复用与失败保留
     │   └── prompt.go            system prompt、用户 prompt（问题 + 历史案例 + 验收要求）、截断
     │
     ├── tools/                   模型能碰到的全部能力，只有 5 个
@@ -70,7 +70,15 @@ code_review/
     │   ├── search.go            search：正则 + glob，不上向量
     │   └── shell.go             run_cmd：命令白名单（构建/检查/测试/看差异），拒绝 shell 元字符
     │
-    ├── verify/goverify.go       build → vet → test；解析 -json 统计真实用例数；失败输出压缩
+    ├── verify/goverify.go       build → vet → test；解析 -json 统计真实用例数；失败输出压缩（超时杀进程树、输出有上限）
+    │
+    ├── proc/                    外部命令执行的两个兜底
+    │   ├── proc.go              Setup：取消时杀整棵进程树、限制 I/O 等待
+    │   ├── proc_windows.go      taskkill /T /F
+    │   ├── proc_unix.go         进程组 + SIGKILL
+    │   └── buffer.go            CappedBuffer：保留头尾、限制内存
+    │
+    ├── textutil/textutil.go     按字节截断但不切断 UTF-8 字符
     │
     ├── workspace/               隔离与度量
     │   ├── worktree.go          detached worktree 的创建/复用/关闭、diff（排除二进制）、改动规模统计
@@ -132,16 +140,18 @@ cmd/*            → app
 app              → 全部
 api              → store queue broker coord obs cases config auth ratelimit
 runner           → agent store broker coord cases queue obs config
-agent            → tools verify workspace config obs
-tools            → config（只读超时等）
-verify           → （无内部依赖）
+agent            → tools verify workspace config obs textutil
+tools            → proc textutil
+verify           → proc textutil
 workspace        → （无内部依赖）
 store            → obs（仅日志）
 queue/broker     → obs
 coord            → obs
-cases            → obs
+cases            → obs textutil
 config           → （无内部依赖）
 obs              → （无内部依赖）
+proc             → （无内部依赖）
+textutil         → （无内部依赖）
 ```
 
 被违反时最典型的症状：在 `store` 里 import `api` 会形成环；在 `api` 里直接调

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/components/tool"
 )
@@ -129,5 +130,21 @@ func TestRunCmdWhitelist(t *testing.T) {
 		if !allowed(c) {
 			t.Errorf("合法命令 %q 被白名单误拦", c)
 		}
+	}
+}
+
+// TestTruncateKeepsUTF8Valid 锁住工具输出的截断边界：
+// 截断点落在中文/emoji 中间时不能产出非法 UTF-8。
+func TestTruncateKeepsUTF8Valid(t *testing.T) {
+	// "你" 占 3 字节，max=4 落在「好」的中间
+	got := truncate("你好世界", 4)
+	if !utf8.ValidString(got) {
+		t.Fatalf("截断后不是合法 UTF-8: %q", got)
+	}
+	if !strings.HasPrefix(got, "你") {
+		t.Fatalf("应保留完整的第一个字，实际 %q", got)
+	}
+	if !strings.Contains(got, "输出已截断") {
+		t.Fatalf("截断后应带提示，实际 %q", got)
 	}
 }

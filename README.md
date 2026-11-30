@@ -136,8 +136,10 @@ sequenceDiagram
         G->>WT: list_dir / read_file / search
         G->>WT: edit_file（拒绝 *_test.go）
         G->>WT: run_cmd（白名单 + 无 shell 元字符）
-        G->>R: Publish 事件
-        R-->>U: SSE 实时推送（可来自任意实例）
+        G->>W: OnEvent（think / tool_call / tool_result）
+        W->>W: 落库 task_step，拿到 id
+        W->>R: Publish 事件（带 task_step.id）
+        R-->>U: SSE 实时推送（id 用于去重）
     end
 
     W->>V: go build → vet → test
@@ -198,6 +200,8 @@ internal/
   agent/            eino ADK 组装、system prompt、Fix 闭环、OnEvent 回调、结果可信度判定
   tools/            5 个工具 + 越界防护 + 命令白名单
   verify/           build → vet → test，统计实际跑了多少用例，失败输出压缩
+  proc/             外部命令：取消时杀整棵进程树、有上限的输出缓冲
+  textutil/         按字节截断但不切断 UTF-8 字符
   workspace/        worktree 生命周期、diff（过滤二进制）、改动规模统计
   store/            Store 接口 + gorm/MySQL + 内存双实现（含用量与成本列）
   broker/           事件总线接口 + Redis Pub/Sub + 进程内降级
@@ -360,6 +364,10 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 用别的配置文件：`CONFIG_FILE=/path/to/config.yaml`。
 显式指定却找不到文件会**直接报错**，不会静默回落到默认值。
 
+数值越界会在加载时回落到默认值：`sse_poll_sec: 0` 会让 `time.NewTicker` panic，
+`repo_lock_ttl_sec: 0` 会让所有任务拿不到锁，`verify_timeout_sec: 0` 会让验证立即超时。
+只处理非法值——等待时间、预算、配额、保留期这些 `0` 本身有意义的项保持原样。
+
 不加参数时的查找顺序是「当前目录 → `internal/config/`」。任意配置项都能用
 环境变量覆盖（`REDIS_ADDR`、`MAX_WORKERS`…），优先级最高。
 
@@ -401,6 +409,8 @@ curl -N -H "Authorization: Bearer $KEY" localhost:8789/api/v1/tasks/<id>/events
 ```
 
 SSE 事件类型：`history`（回放落库步骤）、`hint`（召回的历史案例数）、`think`、`tool_call`、`tool_result`、`error`、`done`。
+
+落库事件带标准 SSE `id:` 字段（值就是 `task_step.id`），回放与实时事件重叠时客户端按它去重；`seq` 是「第几轮」，同一轮可能有多条事件共享，不能当唯一标识。服务端在单条连接内也会按 `id` 去重。
 
 错误响应：
 
@@ -489,7 +499,7 @@ codebug_instance_info{bus="redis",cancel="redis",cases="milvus+async",instance="
 
 | 列 | 类型 | 说明 |
 |---|---|---|
-| `id` | `BIGINT` PK AUTO_INCREMENT | |
+| `id` | `BIGINT` PK AUTO_INCREMENT | 自增主键；同时作为 SSE 事件 `id` 用于去重 |
 | `task_id` | `VARCHAR(36)` | 关联任务 |
 | `seq` | `INT` | 第几轮 |
 | `kind` | `VARCHAR(24)` | `think/tool_call/tool_result` |
@@ -497,7 +507,7 @@ codebug_instance_info{bus="redis",cancel="redis",cases="milvus+async",instance="
 | `content` | `MEDIUMTEXT NULL` | 内容（单条已截断，防撑爆） |
 
 索引 `idx_step_task (task_id, seq)`：SSE 回放按 `task_id` 取、按 `seq` 排序，正好覆盖。
-注意同一轮的多个工具调用 `seq` 相同，所以查询用 `ORDER BY seq, id` 保证顺序稳定。
+注意同一轮的多个工具调用 `seq` 相同，所以查询用 `ORDER BY seq, id` 保证顺序稳定；SSE 去重也必须用 `id`，不能用 `seq`。
 
 表结构由 `migrations/001_init.sql` 显式定义，**不用 gorm AutoMigrate** —— 建表语句要能被 review、能进变更评审，而不是运行时猜出来的。
 
@@ -614,7 +624,7 @@ API 与 worker 用同一套指标代码，却各自暴露 `/metrics`——因为
 diff 只是一段文本，脱离基线没有意义：既判断不了「现在还能不能打上」，也说不清改动发生在哪个版本。所以任务在建 worktree 的那一刻就记下 HEAD，应用前先比对当前提交——不一致直接拒绝，而不是赌它「大概率能对上」。落地本身分三步：`--numstat` 解析、`--check` 试运行、最后真写，前三步任一失败仓库一个字节都不变。`--ignore-whitespace` 是有意的宽容：CRLF 与 LF 的差异来自工作区配置，不是补丁的错误，为此拒绝应用等于把环境问题甩给用户。另外补丁只打回任务自己的仓库，不接受调用方另指路径——少一个能打错的地方。
 
 **37. 失败的现场留着，成功的现场删掉。**
-一次修复失败的成本是一万多 token 加几十秒编译，而前面几轮定位到的东西全在那些改动里。所以验证没过时保留工作区，下一次续跑在同一个副本里接着改；成功则照删——成功没什么可复用的，留着只会让临时目录涨。续跑也不是无脑继续：提示词里带上「上次卡在哪、失败信息是什么」，并要求它先看清已改内容再决定继续还是回退，否则模型容易把两个方向叠在一起。
+一次修复失败的成本是一万多 token 加几十秒编译，而前面几轮定位到的东西全在那些改动里。所以只要这次没有成功——验证没过、模型报错、轮数用尽——就保留工作区，下一次续跑在同一个副本里接着改；成功则照删。这里踩过一个坑：早期只在「验证失败」那条路径上设置保留标志，模型中途报错时走的是提前返回，defer 照样把现场删了，而那种失败恰恰最需要续跑。现在默认按「失败就留」处理，只有调用方明确取消、或一步都没走成才清理。续跑也不是无脑继续：提示词里带上「上次卡在哪、失败信息是什么」，并要求它先看清已改内容再决定继续还是回退，否则模型容易把两个方向叠在一起。
 
 **38. 按「链」组织续跑，不按「上一次」。**
 续跑的 `retry_of` 指向这条链的**第一次尝试**，不是直接父任务。指向第一次，整条链就能用同一个值聚合——「这个 bug 一共试了几次」是一句 `COUNT` 而不是递归查询；工作区也按它命名，所有尝试共用一份现场。指向父任务则要沿链回溯，每加一层多一次查询，收益却没有。同一条链同时只允许一个尝试在跑，因为并发的两次续跑读的是同一个工作区，后一份会在前一份没跑完的中间状态上动手。
@@ -624,6 +634,18 @@ diff 只是一段文本，脱离基线没有意义：既判断不了「现在还
 
 **40. 编译产物不许落在被测仓库里。**
 `/verify` 直接跑在用户的原仓库上，而 `go build ./...` 会把 main 包的二进制写到当前目录——验证一次污染一次，还会混进之后的 diff 统计。所以 build 阶段用 `-o <临时目录> ./...` 把产物挪出去；纯库模块会因此报 `no main packages to build`，那不是编译失败（类型检查已经做完），按通过处理。这两个坑各踩过一次：先是产物污染，改成不带 `-o` 之后，又变成「所有库项目都判编译失败」。
+
+**41. SSE 去重用落库主键，不用轮次序号。**
+`seq` 是「第几轮」，同一轮的多个工具调用/结果共享同一个值；拿它去重会把同轮其余事件全丢掉。现在事件落库后带 `task_step.id` 广播，SSE 的 `id:` 与回放共用同一个值，服务端在单条连接内也按它去重。
+
+**42. 终态落库失败要重试，重试完还失败就进死信。**
+任务跑完、消息 ack、终态却没写进去，任务会永远停在 running，而且日志里干干净净。现在 `persistTerminal` 重试一次，仍失败就返回 error 交给队列进死信；宁可多一条死信，也不要一个静默卡住的任务。
+
+**43. 命令超时要杀整棵进程树，输出要有上限。**
+`go test` 会拉起测试二进制，只 kill 直接子进程会留下孤儿占着工作区文件；Windows 用 `taskkill /T`，Unix 用进程组 SIGKILL。输出先截到头尾各 256KB 再解析，避免一次失败的测试把进程内存撑爆。
+
+**44. 配置越界在加载时回落，不带进运行时。**
+SSE 回查间隔为 0 会让 `time.NewTicker` panic，锁 TTL 为 0 会让所有任务拿不到锁，验证超时为 0 会让验证立即超时。`Load` 统一把非法值回落到默认值；只处理「非法」——0 本身有意义的等待、预算、配额保持原样。
 
 
 
@@ -725,7 +747,9 @@ CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：只跑 `windows-
 - **失败现场只保留 1 小时**：worker 每小时 `Sweep` 一次，清掉年龄超过 1 小时的目录。超过这个窗口再续跑，会退化成从 HEAD 重跑，任务的 `resumed` 会如实记成 `false`。
 - **续跑按链幂等**：同一条修复链上还有任务在跑时，新的续跑会被拒（`409` + `active`）。这条保护由一把按链名的短锁兜着，锁服务不可用时放行，极端情况下仍可能多建一条——和并发配额一样的 fail-open 取舍。
 - **没有延迟重试**。任务失败直接进死信队列，不做退避重试（RabbitMQ 原生延迟需要 `delayed-message-exchange` 插件）。
-- **消息重投会让同一条 SSE 连接收到两轮事件**，`seq` 会重复。客户端按 `seq` 去重即可，服务端不做跨执行的去重。
+- **网关不回 usage 时 token 预算无法生效**：某些 OpenAI 兼容网关不返回用量，此时 token / 成本为 0，报告里 `usage_known=false`，配置的 `TOKEN_BUDGET` 不会触发，只会在日志里告警。轮数上限仍然是硬兜底。
+- **终态落库失败会进死信**：任务跑完但状态写不进去时，`persistTerminal` 重试一次，仍失败就返回错误让队列转入死信。任务可能停留在 running，需要人工核对——这比静默 ack 后永远查不到原因好。
+- **消息重投会让同一条 SSE 连接收到两轮事件**，但每条落库事件都有唯一的 `id`（`task_step.id`），客户端按 `id` 去重即可；`seq` 只是轮次，同一轮可能有多条事件共享它。
 - **鉴权只有 API Key**。没有 OAuth / JWT / 签名，密钥也没有过期时间。轮换只能做到「不停机」：同名挂新旧两把密钥 → 客户端切换 → 撤掉旧的，每一步都要改配置重启（没有热加载）。
 - **没配 Redis 时限流与并发配额都会退化**：限流按实例数放大，并发配额的锁只在本进程内有效。多实例部署必须配 Redis。
 - **案例清理只在 worker 的消费循环里跑**：纯 API 实例（`WORKER=false`）不清理；所有实例都停着的时候也不会清理。清理间隔 6 小时。

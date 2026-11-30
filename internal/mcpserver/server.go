@@ -16,6 +16,7 @@ import (
 
 	"github.com/liu/codebug/internal/agent"
 	"github.com/liu/codebug/internal/runner"
+	"github.com/liu/codebug/internal/textutil"
 	"github.com/liu/codebug/internal/verify"
 )
 
@@ -141,9 +142,11 @@ func handleVerify(ctx context.Context, f Fixer, in VerifyInput) (*mcp.CallToolRe
 	return nil, out, nil
 }
 
+// clip 截断 diff，避免一次响应把 MCP 客户端撑爆。
+// 按字节限长但不切断 UTF-8 字符——diff 里带中文注释时硬切会产出乱码。
 func clip(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + fmt.Sprintf("\n...（diff 已截断，原始长度 %d 字节）", len(s))
+	return textutil.Cut(s, max) + fmt.Sprintf("\n...（diff 已截断，原始长度 %d 字节）", len(s))
 }

@@ -43,7 +43,13 @@ func (s *Server) streamEvents(c *gin.Context) {
 		return
 	}
 
-	st := &eventStream{store: s.store, gin: c, flusher: flusher, taskID: taskID}
+	st := &eventStream{
+		store:   s.store,
+		gin:     c,
+		flusher: flusher,
+		taskID:  taskID,
+		seen:    make(map[int64]struct{}),
+	}
 
 	// 已终态的任务不会再有新事件，直接回放落库的步骤即可
 	if terminal(task.Status) {
@@ -73,8 +79,9 @@ func (s *Server) streamEvents(c *gin.Context) {
 				return
 			}
 			st.write(ev, ev.Kind)
-			if isStepEvent(ev.Kind) {
-				// 这条事件同时会落库，推进游标，避免兜底回放时重复发送
+			// 只有真正落库的事件才推进游标：写入失败时 ID 为 0，
+			// 它没有对应的行，推进游标会让下一次回放跳过后面的事件。
+			if isStepEvent(ev.Kind) && ev.ID > 0 {
 				st.written++
 			}
 
@@ -99,8 +106,9 @@ type eventStream struct {
 	gin      *gin.Context
 	flusher  http.Flusher
 	taskID   string
-	written  int  // 已经推给客户端的落库步骤条数，用于只补增量
-	finished bool // 是否已发过 done，避免「任务自己发的 done」和「总线关闭」各发一次
+	written  int                // 已经推给客户端的落库步骤条数，用于只补增量
+	seen     map[int64]struct{} // 已经写出的 task_step.id，用于实时/回放去重
+	finished bool               // 是否已发过 done，避免「任务自己发的 done」和「总线关闭」各发一次
 }
 
 // replay 把「还没推给客户端的落库步骤」补写一遍。
@@ -115,12 +123,16 @@ func (e *eventStream) replay(ctx context.Context) {
 		e.written = 0 // 防御：存储被清空时从头补
 	}
 	for _, st := range steps[e.written:] {
-		e.write(agent.Event{Seq: st.Seq, Kind: st.Kind, Tool: st.ToolName, Content: st.Content}, "history")
+		e.write(agent.Event{ID: st.ID, Seq: st.Seq, Kind: st.Kind, Tool: st.ToolName, Content: st.Content}, "history")
 	}
 	e.written = len(steps)
 }
 
 // write 输出一条 SSE 事件。写失败说明连接已断，直接放弃。
+//
+// 去重按 task_step.id：订阅后先回放、再消费实时事件，同一条落库事件
+// 可能同时出现在两边，靠 id 只发一次。没有 id 的是控制事件（done/error），
+// 它们本来就不会被回放，不需要去重。
 //
 // done 只发一次：任务自己发的 done 事件和「总线关闭」都会走到这里，
 // 两遍结束标记会让客户端重复收尾。
@@ -131,11 +143,23 @@ func (e *eventStream) write(ev agent.Event, name string) {
 		}
 		e.finished = true
 	}
+	if ev.ID > 0 {
+		if _, dup := e.seen[ev.ID]; dup {
+			return
+		}
+		e.seen[ev.ID] = struct{}{}
+	}
 	body, err := json.Marshal(ev)
 	if err != nil {
 		return
 	}
-	if _, err := fmt.Fprintf(e.gin.Writer, "event: %s\ndata: %s\n\n", name, body); err != nil {
+	var line string
+	if ev.ID > 0 {
+		line = fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", ev.ID, name, body)
+	} else {
+		line = fmt.Sprintf("event: %s\ndata: %s\n\n", name, body)
+	}
+	if _, err := fmt.Fprint(e.gin.Writer, line); err != nil {
 		return
 	}
 	e.flusher.Flush()

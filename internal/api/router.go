@@ -275,7 +275,10 @@ func (s *Server) submit(c *gin.Context, task *store.Task, job queue.Job) {
 		// 前端只能看到一个不动的进度条。
 		task.Status = store.StatusFailed
 		task.Error = "任务投递失败: " + err.Error()
-		_ = s.store.UpdateTask(c.Request.Context(), task)
+		if upErr := s.store.UpdateTask(c.Request.Context(), task); upErr != nil {
+			// 连失败状态都写不进去时，任务会停在 pending；至少把原因留在日志里。
+			log.Printf("任务 %s 投递失败且状态落库失败（会停在 pending）: %v", task.ID, upErr)
+		}
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": task.Error, "id": task.ID})
 		return
 	}

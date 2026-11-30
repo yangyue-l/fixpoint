@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/liu/codebug/internal/textutil"
 )
 
 // Milvus 用 Milvus 存案例向量，按内积（向量已归一化，等价余弦）召回。
@@ -513,9 +515,10 @@ func isAlreadyExists(err error) bool {
 }
 
 // clip 截断错误信息，避免把整个响应体塞进日志。
+// 按字节限长但不切断 UTF-8 字符，否则日志里会出现乱码。
 func clip(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + "..."
+	return textutil.Cut(s, max) + "..."
 }

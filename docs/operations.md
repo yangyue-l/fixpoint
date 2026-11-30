@@ -121,9 +121,12 @@ API 实例（`:8787/metrics`）与 worker（`WORKER_METRICS_ADDR`，如 `:19091`
 任务状态在抢锁**之前**就置成 running 了，所以「running 但很久没动静」有两种可能：
 
 1. **在排队等仓库锁**：日志里会有「仓库 X 有任务在跑，本次排队 …」。等锁上限是 `REPO_LOCK_WAIT_SEC`
-2. **真的卡住**：看 `GET /tasks/:id/steps` 最后一步是什么。卡在 `run_cmd` 通常是某个命令不返回（有超时兜底）
+2. **真的卡住**：看 `GET /tasks/:id/steps` 最后一步是什么。卡在 `run_cmd` 通常是某个命令不返回（有超时兜底，会连测试子进程一起杀）
+3. **终态没写进去**：任务其实已经跑完，但更新数据库失败。日志里会有「写入任务 … 终态失败」，
+   消息会被转入死信队列；任务状态可能停在 running，需要人工核对后修正。正常情况下
+   `persistTerminal` 已经重试过一次，连续失败说明数据库真的不可用
 
-两种情况都能用 `POST /tasks/:id/cancel` 收场。
+三种情况都能用 `POST /tasks/:id/cancel` 收场（终态没写进去的那条需要人工修正库里的状态）。
 
 ### SSE 连上了但收不到事件
 
@@ -131,6 +134,8 @@ API 实例（`:8787/metrics`）与 worker（`WORKER_METRICS_ADDR`，如 `:19091`
 2. `/healthz` 的 `bus` 是 `local`？那跨实例必然收不到（任务在别的进程上）
 3. 事件总量少是正常的：`think` / `tool_call` / `tool_result` 各一轮才几条
 4. 兜底是定时回查（`SSE_POLL_SEC`，默认 10s）：极端情况下最多晚一个周期收尾
+5. 回放与实时事件可能重复：落库事件带 SSE `id:`（`task_step.id`），按它去重即可；
+   `seq` 只是轮次，同一轮可能有多条事件共享，不能当唯一标识
 
 ### 一直 401
 
@@ -172,6 +177,8 @@ API 实例（`:8787/metrics`）与 worker（`WORKER_METRICS_ADDR`，如 `:19091`
 1. 详情里的 `prompt_tokens` 通常是大头：历史案例注入和失败摘要回填都会推高它
 2. `price_*_per_m` 没配时为 0，成本列会一直显示 0——这不是省钱，是没计价
 3. `avg_tokens` 突然翻倍，先看 `steps`：轮数涨了通常是模型在原地打转（同一个编译错误反复试）
+4. 详情里 token / 成本全是 0，且日志有「网关未返回 usage」→ 网关没报用量，报告里 `usage_known=false`。
+   这不是免费，配置的 `token_budget` 也因此不会触发；轮数上限仍然生效
 
 ### 仓库里出现奇怪的东西
 
@@ -292,3 +299,7 @@ docker exec codebug-mysql mysqldump -uroot -p<pwd> codebug > backup.sql
 | `MAX_INFLIGHT_PER_CALLER` | 5 | 单个调用方能把队列占满 |
 
 经验值：一台 8 核机器跑 2 个 worker（`MAX_WORKERS=2`）比较稳，编译会和模型调用抢 CPU。
+
+越界值（0 或负数）在加载时回落到默认值：`SSE_POLL_SEC=0` 会让 `time.NewTicker` panic，
+`REPO_LOCK_TTL_SEC=0` 会让所有任务拿不到锁，`VERIFY_TIMEOUT_SEC=0` 会让验证立即超时。
+只处理非法值，等待时间、预算、配额、保留期这些 `0` 本身有意义的项保持原样。

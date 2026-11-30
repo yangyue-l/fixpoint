@@ -16,6 +16,8 @@ import (
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
+
+	"github.com/liu/codebug/internal/textutil"
 )
 
 // guard 把一切路径限制在作业目录内。
@@ -87,9 +89,11 @@ func p(t schema.DataType, desc string, required bool) *schema.ParameterInfo {
 }
 
 // truncate 统一截断过长的工具输出，避免单次读取就把上下文撑爆。
+// 按字节限长但保证不切断 UTF-8 字符——中文注释、中文报错被切坏后
+// 会以乱码形式发给模型并落进事件表。
 func truncate(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + fmt.Sprintf("\n...（输出已截断，原始长度 %d 字节）", len(s))
+	return textutil.Cut(s, max) + fmt.Sprintf("\n...（输出已截断，原始长度 %d 字节）", len(s))
 }

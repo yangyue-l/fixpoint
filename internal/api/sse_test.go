@@ -198,3 +198,67 @@ func TestHealthzExposesModes(t *testing.T) {
 		}
 	}
 }
+
+// TestSSEReplayCarriesStepID 确认回放事件带 task_step.id：
+// 客户端要按它去重，而不是按「第几轮」的 seq。
+func TestSSEReplayCarriesStepID(t *testing.T) {
+	srv, mem, _ := newTestServer(t)
+	newTask(t, mem, store.StatusSucceeded)
+	appendStep(t, mem, 1, "think", "先看代码")
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/v1/tasks/task-1/events", nil)
+	srv.Router().ServeHTTP(w, req)
+
+	body := w.Body.String()
+	if !strings.Contains(body, "id: 1") {
+		t.Fatalf("回放事件应带 SSE id\n%s", body)
+	}
+	if !strings.Contains(body, `"id":1`) {
+		t.Fatalf("事件体应包含 task_step.id\n%s", body)
+	}
+}
+
+// TestSSEDedupesByStepID 覆盖「回放与实时重叠」：
+// 同一条落库事件在两边各来一次，只能写出一条。
+func TestSSEDedupesByStepID(t *testing.T) {
+	srv, mem, bus := newTestServer(t)
+	newTask(t, mem, store.StatusRunning)
+	appendStep(t, mem, 1, "think", "历史事件")
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/v1/tasks/task-1/events", nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.Router().ServeHTTP(w, req)
+	}()
+
+	time.Sleep(150 * time.Millisecond) // 等订阅 + 回放完成
+
+	// 模拟同一条步骤又被实时推了一次（id 相同、内容故意不同以便断言）
+	if err := bus.Publish(context.Background(), "task-1", agent.Event{
+		ID: 1, Seq: 1, Kind: "think", Content: "重复事件",
+	}); err != nil {
+		t.Fatalf("发布失败: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	_ = bus.Finish(context.Background(), "task-1")
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Finish 之后连接没有关闭")
+	}
+
+	body := w.Body.String()
+	if !strings.Contains(body, "历史事件") {
+		t.Fatalf("回放内容丢了\n%s", body)
+	}
+	if strings.Contains(body, "重复事件") {
+		t.Fatalf("相同 id 的实时事件应被去重\n%s", body)
+	}
+	if n := strings.Count(body, "id: 1"); n != 1 {
+		t.Fatalf("id=1 应只出现一次，实际 %d 次\n%s", n, body)
+	}
+}

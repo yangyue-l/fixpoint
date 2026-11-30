@@ -150,11 +150,97 @@ func Load(paths ...string) (Config, error) {
 
 	cfg := fc.toConfig()
 	applyEnv(&cfg)
+	cfg.normalize()
 
 	if cfg.InstanceID == "" {
 		cfg.InstanceID = uuid.NewString()[:8]
 	}
 	return cfg, nil
+}
+
+// normalize 把越界的数值配置回落到默认值。
+//
+// 这些值不能留到运行时才发现：SSE 回查间隔为 0 会让 time.NewTicker panic，
+// 仓库锁 TTL 为 0 会让每个任务都拿不到锁，验证超时为 0 会让所有验证立即超时。
+// 只处理「非法值」——0 本身有意义的字段（等待时间、预算、配额、保留期）
+// 保持原样，避免把「关闭」误改成「开启」。
+func (c *Config) normalize() {
+	def := defaultFileConfig().toConfig()
+
+	if c.MaxIterations <= 0 {
+		c.MaxIterations = def.MaxIterations
+	}
+	if c.LLMTimeout <= 0 {
+		c.LLMTimeout = def.LLMTimeout
+	}
+	if c.VerifyTimeout <= 0 {
+		c.VerifyTimeout = def.VerifyTimeout
+	}
+	if c.RepoLockTTL <= 0 {
+		c.RepoLockTTL = def.RepoLockTTL
+	}
+	if c.RepoLockWait < 0 {
+		c.RepoLockWait = 0
+	}
+	if c.SSEPollInterval <= 0 {
+		c.SSEPollInterval = def.SSEPollInterval
+	}
+	if c.MaxWorkers <= 0 {
+		c.MaxWorkers = def.MaxWorkers
+	}
+	if strings.TrimSpace(c.HTTPAddr) == "" {
+		c.HTTPAddr = def.HTTPAddr
+	}
+	if strings.TrimSpace(c.QueueName) == "" {
+		c.QueueName = def.QueueName
+	}
+
+	if c.RateLimitRPM < 0 {
+		c.RateLimitRPM = 0
+	}
+	if c.TaskRateLimitRPM < 0 {
+		c.TaskRateLimitRPM = 0
+	}
+	if c.MaxInflightPerCaller < 0 {
+		c.MaxInflightPerCaller = 0
+	}
+	if c.TokenBudget < 0 {
+		c.TokenBudget = 0
+	}
+	if c.MaxChangedFiles < 0 {
+		c.MaxChangedFiles = 0
+	}
+	if c.MaxChangedLines < 0 {
+		c.MaxChangedLines = 0
+	}
+	if c.PriceInputPerM < 0 {
+		c.PriceInputPerM = 0
+	}
+	if c.PriceOutputPerM < 0 {
+		c.PriceOutputPerM = 0
+	}
+
+	if c.CaseTopK <= 0 {
+		c.CaseTopK = def.CaseTopK
+	}
+	if c.EmbeddingDim <= 0 {
+		c.EmbeddingDim = def.EmbeddingDim
+	}
+	if c.CaseRetentionDays < 0 {
+		c.CaseRetentionDays = 0
+	}
+	if c.CaseMaxCount < 0 {
+		c.CaseMaxCount = 0
+	}
+	if c.CaseMinScore < 0 {
+		c.CaseMinScore = 0
+	}
+	if c.CaseMinScore > 1 {
+		c.CaseMinScore = 1
+	}
+	if c.RedisDB < 0 {
+		c.RedisDB = 0
+	}
 }
 
 // resolveConfigPath 返回配置文件路径，以及它是否是「显式指定」的。

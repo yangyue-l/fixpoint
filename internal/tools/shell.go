@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/schema"
+
+	"github.com/liu/codebug/internal/proc"
 )
 
 type runCmdArgs struct {
@@ -85,8 +87,15 @@ func newRunCmd(g guard) *baseTool {
 			fields := strings.Fields(cmdline)
 			cmd := exec.CommandContext(cctx, fields[0], fields[1:]...)
 			cmd.Dir = g.root
-			out, err := cmd.CombinedOutput()
-			body := truncate(string(out), 8000)
+			proc.Setup(cmd)
+
+			// go test 失败时输出可能上百 MB；先截到 256KB 再交给 truncate，
+			// 避免为了返回 8000 字节而把整段输出留在内存里。
+			out := proc.NewCappedBuffer(256<<10, 64<<10)
+			cmd.Stdout = out
+			cmd.Stderr = out
+			err := cmd.Run()
+			body := truncate(out.String(), 8000)
 
 			if cctx.Err() == context.DeadlineExceeded {
 				return fmt.Sprintf("命令超时（%ds）已中断：%s\n%s", timeout, cmdline, body), nil

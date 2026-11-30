@@ -1,12 +1,215 @@
 package agent
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/liu/codebug/internal/config"
 	"github.com/liu/codebug/internal/verify"
 	"github.com/liu/codebug/internal/workspace"
 )
+
+// initGitRepo 造一个带一次提交的最小仓库，供 Fix 建 worktree。
+// 用空提交而不是写文件：避开 Windows 的 CRLF 与文件权限差异。
+func initGitRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "test"},
+		{"commit", "--allow-empty", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v 失败: %v\n%s", args, err, out)
+		}
+	}
+	return dir
+}
+
+// toolCallResponse 是第一次模型调用的响应：让 agent 先真正跑一个工具。
+//
+// 必须制造「已经动过手」的现场：模型第一次调用就失败时 steps 为 0，
+// 那种情况本来就没有续跑价值，和这里要覆盖的场景不是一回事。
+const toolCallResponse = `{
+  "id": "chatcmpl-test",
+  "object": "chat.completion",
+  "created": 0,
+  "model": "test-model",
+  "choices": [{
+    "index": 0,
+    "message": {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [{
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "list_dir", "arguments": "{\"path\":\".\"}"}
+      }]
+    },
+    "finish_reason": "tool_calls"
+  }],
+  "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+}`
+
+// newFlakyModel 第一次返回工具调用，之后一律 500。
+func newFlakyModel(t *testing.T) *httptest.Server {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, toolCallResponse)
+			return
+		}
+		http.Error(w, `{"error":{"message":"upstream boom"}}`, http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// newTestEngine 用假模型端点组装引擎；tokenBudget 为 0 表示不设预算。
+func newTestEngine(srv *httptest.Server, tokenBudget int) *Engine {
+	return New(config.Config{
+		BaseURL:       srv.URL,
+		APIKey:        "test",
+		Model:         "test-model",
+		MaxIterations: 2,
+		LLMTimeout:    5 * time.Second,
+		VerifyTimeout: 30 * time.Second,
+		TokenBudget:   tokenBudget,
+	})
+}
+
+// trackWorktree 注册清理，并返回该任务对应的 worktree 路径。
+func trackWorktree(t *testing.T, repo, workID string) string {
+	t.Helper()
+	dir := workspace.WorktreePath(workID)
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dir)
+		prune := exec.Command("git", "worktree", "prune")
+		prune.Dir = repo
+		_ = prune.Run()
+	})
+	return dir
+}
+
+// TestFixKeepsWorktreeOnAgentError 锁住 P0：模型中途报错、轮数用尽这类失败
+// 也必须保留工作区，否则「再试一次」永远接不上上次的现场。
+func TestFixKeepsWorktreeOnAgentError(t *testing.T) {
+	repo := initGitRepo(t)
+	workID := fmt.Sprintf("keep-%d", time.Now().UnixNano())
+	dir := trackWorktree(t, repo, workID)
+
+	_, err := newTestEngine(newFlakyModel(t), 0).Fix(context.Background(), repo, "修一个 bug", Options{
+		WorkID:        workID,
+		KeepOnFailure: true,
+	})
+	if err == nil {
+		t.Fatal("模型第二次调用返回 500，Fix 应返回错误")
+	}
+	if _, statErr := os.Stat(dir); statErr != nil {
+		t.Fatalf("agent 中途报错时应保留工作区供续跑，实际已被删除: %v", statErr)
+	}
+}
+
+// TestFixRemovesWorktreeWhenKeepDisabled 确认开关关掉时仍按原行为清理，
+// 避免 P0 的修复把所有一次性入口的工作区都留下来。
+func TestFixRemovesWorktreeWhenKeepDisabled(t *testing.T) {
+	repo := initGitRepo(t)
+	workID := fmt.Sprintf("drop-%d", time.Now().UnixNano())
+	dir := trackWorktree(t, repo, workID)
+
+	_, err := newTestEngine(newFlakyModel(t), 0).Fix(context.Background(), repo, "修一个 bug", Options{
+		WorkID:        workID,
+		KeepOnFailure: false,
+	})
+	if err == nil {
+		t.Fatal("模型第二次调用返回 500，Fix 应返回错误")
+	}
+	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+		t.Fatalf("KeepOnFailure=false 时应清理工作区，实际仍存在: %v", statErr)
+	}
+}
+
+// stopResponse 是「模型直接收工」的响应，不带 usage。
+const stopResponse = `{
+  "id": "chatcmpl-test",
+  "object": "chat.completion",
+  "created": 0,
+  "model": "test-model",
+  "choices": [{
+    "index": 0,
+    "message": {"role": "assistant", "content": "已修复"},
+    "finish_reason": "stop"
+  }]
+}`
+
+// stopResponseWithUsage 同上，但网关回了 usage。
+const stopResponseWithUsage = `{
+  "id": "chatcmpl-test",
+  "object": "chat.completion",
+  "created": 0,
+  "model": "test-model",
+  "choices": [{
+    "index": 0,
+    "message": {"role": "assistant", "content": "已修复"},
+    "finish_reason": "stop"
+  }],
+  "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+}`
+
+// TestFixReportsUsageKnown 锁住「成本未知」这个语义：
+// 网关不回 usage 时必须能看出来，否则 0 会被误读成「没花钱」，
+// 配了 TokenBudget 也以为有上限。
+func TestFixReportsUsageKnown(t *testing.T) {
+	cases := []struct {
+		name   string
+		body   string
+		known  bool
+		tokens int
+	}{
+		{name: "网关返回 usage", body: stopResponseWithUsage, known: true, tokens: 15},
+		{name: "网关不返回 usage", body: stopResponse, known: false, tokens: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initGitRepo(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(srv.Close)
+
+			workID := fmt.Sprintf("usage-%d", time.Now().UnixNano())
+			trackWorktree(t, repo, workID)
+
+			rep, err := newTestEngine(srv, 1000).Fix(context.Background(), repo, "修一个 bug", Options{
+				WorkID: workID,
+			})
+			if err != nil {
+				t.Fatalf("Fix 不应返回错误: %v", err)
+			}
+			if rep.UsageKnown != tc.known {
+				t.Fatalf("UsageKnown=%v，期望 %v", rep.UsageKnown, tc.known)
+			}
+			if rep.TotalTokens != tc.tokens {
+				t.Fatalf("TotalTokens=%d，期望 %d", rep.TotalTokens, tc.tokens)
+			}
+		})
+	}
+}
 
 // TestJudgeDowngradesWeakEvidence 覆盖「验证通过但证据不够」的三种改判。
 //

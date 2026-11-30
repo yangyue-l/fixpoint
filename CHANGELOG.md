@@ -6,6 +6,53 @@
 
 ---
 
+## 修复 · 代码审查发现的一批边界问题
+
+**问题**（七个，都是「看起来正常、出事时查不到原因」的类型）：
+
+1. 续跑现场在模型报错时被删：保留标志只在验证失败后设置，模型中途报错、轮数用尽
+   走的是提前返回，defer 照样删 worktree；用户点「再试一次」只能从 HEAD 重跑。
+2. 工具输出按字节硬切：read_file / search 的中文内容被切在字符中间，非法 UTF-8
+   发给模型并落库；agent 和 cases 已有边界回退，工具层漏了。
+3. 网关不回 usage 时 token 预算静默失效：go-openai 的 Usage 是值类型，eino-ext
+   永远传非 nil 指针，只看 nil 判断不出来；预算看着配了，实际永远不触发。
+4. 终态落库失败被吞：任务跑完、消息 ack、状态没写进去，任务永远停在 running。
+5. SSE 去重契约错误：seq 是「第几轮」，同一轮多条事件共享，文档却让客户端按
+   seq 去重，照做会丢事件。
+6. 配置越界直接进运行时：sse_poll_sec=0 让 NewTicker panic，repo_lock_ttl_sec=0
+   让所有任务拿不到锁，verify_timeout_sec=0 让验证立即超时。
+7. 超时只杀直接子进程、输出无上限：go test 拉起的测试二进制可能继续跑、占着
+   worktree；失败输出先全量读进内存再截断。
+
+**做了什么**：
+
+- worktree 保留改成「默认失败就留」，成功 / 取消 / 一步没走成才删；补测试覆盖
+  「已跑一步后模型报错」和「开关关闭时照常清理」。
+- 抽出 `textutil.Cut`，统一 tools / agent / cases / mcpserver / milvus 五处截断；
+  verify 的失败摘要也改用它。
+- `usageOf` 把全 0 视为未知；Report 增加 `usage_known`，预算配了但拿不到 usage
+  时显式告警，`task.done` 日志也带上这个字段。
+- `persistTerminal` 重试一次，仍失败返回 error 进死信；`fail` / `markCanceled`
+  也走它，不再静默吞掉终态写失败。
+- 事件先落库拿 `task_step.id` 再广播，SSE 带标准 `id:` 行并按 id 去重；`seq`
+  明确为轮次。回放游标只在事件真的落库后推进。
+- `Load` 增加 `normalize`，非法数值回落默认值；0 本身有意义的项保持原样。
+- 新增 `internal/proc`：Windows `taskkill /T`、Unix 进程组 SIGKILL；
+  `CappedBuffer` 保留头尾各 256KB，避免一次失败的测试把内存撑爆。
+
+**验证**：新增 textutil / proc / persistTerminal / SSE id 去重 / 配置归一化 /
+续跑现场保留的测试；`go vet ./...` 与全量 `go test ./...` 通过，
+`GOOS=linux go build ./internal/proc ./internal/verify ./internal/tools` 通过。
+
+**代价**：
+- 事件改为先落库再推流，每条多一次 DB 往返；换来 SSE id 与回放一致。
+- 终态写库连续失败会把消息送进死信，而不是静默 ack；任务可能停在 running，
+  需要人工核对。
+- 配置越界回落之后，配置里的 typo 不会在启动时炸出来，而是按默认值运行；
+  后续可以补一条启动日志列出被回落的项。
+
+---
+
 ## 修复 · 投递可靠性与通道自愈
 
 **问题**（两个，叠在一起才致命）：

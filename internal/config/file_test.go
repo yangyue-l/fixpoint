@@ -207,3 +207,64 @@ func TestBadYAMLReturnsError(t *testing.T) {
 		t.Fatal("非法 YAML 应该报错，而不是回落默认值")
 	}
 }
+
+// TestLoadNormalizesOutOfRange 锁住「非法数值不能留到运行时」：
+// SSE 间隔为 0 会让 NewTicker panic，锁 TTL 为 0 会让所有任务拿不到锁，
+// 验证超时为 0 会让验证立即超时。Load 必须把它们回落到默认值。
+func TestLoadNormalizesOutOfRange(t *testing.T) {
+	clearEnv(t)
+	path := writeYAML(t, `
+max_iterations: 0
+llm_timeout_sec: 0
+verify_timeout_sec: -5
+repo_lock_ttl_sec: 0
+sse_poll_sec: 0
+max_workers: -1
+http_addr: ""
+case_top_k: 0
+embedding_dim: 0
+`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	checks := []struct {
+		name string
+		got  any
+		want any
+	}{
+		{"max_iterations", cfg.MaxIterations, 40},
+		{"llm_timeout", cfg.LLMTimeout, 180 * time.Second},
+		{"verify_timeout", cfg.VerifyTimeout, 300 * time.Second},
+		{"repo_lock_ttl", cfg.RepoLockTTL, 90 * time.Second},
+		{"sse_poll", cfg.SSEPollInterval, 10 * time.Second},
+		{"max_workers", cfg.MaxWorkers, 2},
+		{"http_addr", cfg.HTTPAddr, ":8787"},
+		{"case_top_k", cfg.CaseTopK, 3},
+		{"embedding_dim", cfg.EmbeddingDim, 512},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s 应回落默认值 %v，实际 %v", c.name, c.want, c.got)
+		}
+	}
+}
+
+// TestLoadNormalizesEnvZero 确认环境变量同样不能把关键间隔配成 0。
+func TestLoadNormalizesEnvZero(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("SSE_POLL_SEC", "0")
+	t.Setenv("REPO_LOCK_TTL_SEC", "0")
+
+	cfg, err := Load(writeYAML(t, "http_addr: \":9999\"\n"))
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if cfg.SSEPollInterval != 10*time.Second {
+		t.Errorf("SSE 间隔应回落 10s，实际 %s", cfg.SSEPollInterval)
+	}
+	if cfg.RepoLockTTL != 90*time.Second {
+		t.Errorf("锁 TTL 应回落 90s，实际 %s", cfg.RepoLockTTL)
+	}
+}

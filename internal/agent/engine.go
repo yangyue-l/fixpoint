@@ -14,6 +14,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/liu/codebug/internal/config"
+	"github.com/liu/codebug/internal/textutil"
 	"github.com/liu/codebug/internal/tools"
 	"github.com/liu/codebug/internal/verify"
 	"github.com/liu/codebug/internal/workspace"
@@ -55,6 +56,11 @@ type Hint struct {
 
 // Event 是 agent 执行过程中的一个可观测节点。
 type Event struct {
+	// ID 是这条事件落库后的 task_step 主键，SSE 用它做去重。
+	//
+	// Seq 是「第几轮」，同一轮的多个工具调用/结果共享同一个 Seq，
+	// 不能拿来当唯一标识；控制事件（done/error）不落库，ID 为 0。
+	ID      int64  `json:"id,omitempty"`
 	Seq     int    `json:"seq"`
 	Kind    string `json:"kind"` // think / tool_call / tool_result
 	Tool    string `json:"tool,omitempty"`
@@ -89,6 +95,12 @@ type Report struct {
 	CompletionTokens int   `json:"completion_tokens"`
 	TotalTokens      int   `json:"total_tokens"`
 	CostMicros       int64 `json:"cost_micros"`
+
+	// UsageKnown 表示网关是否真的返回了用量。
+	//
+	// 没有它，调用方无法区分「这次几乎没花 token」和「网关根本没报」；
+	// 更糟的是 TokenBudget 会因此静默失效——预算守卫看着在，实际永远不会触发。
+	UsageKnown bool `json:"usage_known"`
 }
 
 // Engine 持有模型配置，每次任务现场组装 agent。
@@ -118,13 +130,19 @@ func (e *Engine) Fix(ctx context.Context, repoRoot, problem string, opts Options
 	if err != nil {
 		return nil, err
 	}
-	// 验证没过时可能要把工作区留给下一次续跑，清理动作因此受一个标志位控制。
-	// 清理必须用独立的 context：业务 ctx 往往已经超时/取消，那时就删不掉 worktree 了。
-	keepWorktree := false
+	// 失败现场默认保留（只要调用方要），成功或调用方取消时再删。
+	//
+	// 不能只在验证失败后赋值：模型报错、轮数用尽也是失败，而那条路径
+	// 恰恰最需要续跑——只在末尾赋值会让 defer 把现场删掉，下一次只能从
+	// HEAD 重来。steps 用来排除「模型都没起来」的空目录。
+	keepWorktree := opts.KeepOnFailure
+	steps := 0
 	defer func() {
-		if keepWorktree {
+		if keepWorktree && steps > 0 && ctx.Err() == nil {
+			log.Printf("本次未成功，保留工作区 %s 供续跑", ws.Dir())
 			return
 		}
+		// 清理必须用独立的 context：业务 ctx 往往已经超时/取消，那时就删不掉 worktree 了。
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		_ = ws.Close(cleanCtx)
@@ -146,9 +164,9 @@ func (e *Engine) Fix(ctx context.Context, repoRoot, problem string, opts Options
 	}
 	runner := adk.NewRunner(runCtx, adk.RunnerConfig{Agent: ag})
 
-	steps := 0
 	var summary strings.Builder
 	var promptTokens, completionTokens int
+	usageSeen := false // 至少有一条模型响应带了 usage，预算才谈得上生效
 	budgetHit := false
 
 	emit := func(ev Event) {
@@ -182,6 +200,7 @@ loop:
 		case schema.Assistant:
 			steps++
 			if u := usageOf(msg); u != nil {
+				usageSeen = true
 				promptTokens += u.PromptTokens
 				completionTokens += u.CompletionTokens
 			}
@@ -227,13 +246,18 @@ loop:
 	totalTokens := promptTokens + completionTokens
 	res = e.judge(res, st, budgetHit, totalTokens)
 
+	// 预算配了但网关一条 usage 都没给：守卫其实没生效。必须显式告警，
+	// 否则「配了 TokenBudget」会给人一种有成本上限的错觉。
+	if e.cfg.TokenBudget > 0 && steps > 0 && !usageSeen {
+		log.Printf("[%s] 网关未返回 usage，TokenBudget=%d 本次无法生效（成本与 token 均为未知）",
+			e.cfg.InstanceID, e.cfg.TokenBudget)
+	}
+
+	// 成功就删；失败保留（defer 里统一打日志，错误返回路径也走这里）。
 	// 失败的现场比成功的更值钱：成功的现场删掉只损失一次复现机会，
 	// 失败的现场删掉就等于把「为什么没修好」连同改了一半的代码一起扔掉，
 	// 下一次续跑只能从 HEAD 重来。
 	keepWorktree = opts.KeepOnFailure && !res.OK
-	if keepWorktree {
-		log.Printf("验证未通过（%s），保留工作区 %s 供续跑", res.Stage, ws.Dir())
-	}
 
 	return &Report{
 		OK:               res.OK,
@@ -249,6 +273,7 @@ loop:
 		CompletionTokens: completionTokens,
 		TotalTokens:      totalTokens,
 		CostMicros:       e.costMicros(promptTokens, completionTokens),
+		UsageKnown:       usageSeen,
 	}, nil
 }
 
@@ -292,11 +317,19 @@ func verdict(orig verify.Result, stage, msg string) verify.Result {
 }
 
 // usageOf 取出模型响应的用量。网关不回 usage 时返回 nil。
+//
+// 不能只判断 Usage == nil：go-openai 的 Usage 是值类型，网关不返回时
+// eino-ext 传进来的仍然是一个全 0 的结构体。全 0 对真实调用不可能成立
+// （至少 system prompt 就会占 token），所以把它同样视为「没有用量」。
 func usageOf(msg *schema.Message) *schema.TokenUsage {
-	if msg.ResponseMeta == nil {
+	if msg.ResponseMeta == nil || msg.ResponseMeta.Usage == nil {
 		return nil
 	}
-	return msg.ResponseMeta.Usage
+	u := msg.ResponseMeta.Usage
+	if u.PromptTokens == 0 && u.CompletionTokens == 0 && u.TotalTokens == 0 {
+		return nil
+	}
+	return u
 }
 
 // costMicros 把用量折算成「微元」（1 元 = 1,000,000 微元）。
@@ -404,9 +437,5 @@ func clip(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	cut := max
-	for cut > 0 && (s[cut]&0xC0) == 0x80 {
-		cut--
-	}
-	return s[:cut] + "...(已截断)"
+	return textutil.Cut(s, max) + "...(已截断)"
 }

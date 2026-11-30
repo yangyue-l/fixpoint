@@ -14,6 +14,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/liu/codebug/internal/proc"
+	"github.com/liu/codebug/internal/textutil"
 )
 
 // Result 是一次完整验证的结论。
@@ -85,8 +88,16 @@ func Run(ctx context.Context, dir string, timeout time.Duration) Result {
 func runStage(ctx context.Context, dir string, s stage, start time.Time) (Result, bool) {
 	cmd := exec.CommandContext(ctx, "go", s.args...)
 	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	body := string(out)
+	proc.Setup(cmd)
+
+	// 输出可能非常大（几千个编译错误），只保留头尾各 256KB，
+	// 既不丢关键信息，也不会让一个失败的命令把进程内存撑爆。
+	out := proc.NewCappedBuffer(256<<10, 256<<10)
+	cmd.Stdout = out
+	cmd.Stderr = out
+
+	err := cmd.Run()
+	body := out.String()
 
 	if ctx.Err() == context.DeadlineExceeded {
 		return Result{
@@ -119,8 +130,9 @@ func runStage(ctx context.Context, dir string, s stage, start time.Time) (Result
 func runTests(ctx context.Context, dir string, start time.Time) Result {
 	cmd := exec.CommandContext(ctx, "go", "test", "./...", "-count=1", "-json")
 	cmd.Dir = dir
+	proc.Setup(cmd)
 
-	tally := &testTally{}
+	tally := newTestTally()
 	cmd.Stdout = tally
 	cmd.Stderr = tally
 
@@ -156,9 +168,15 @@ func runTests(ctx context.Context, dir string, start time.Time) Result {
 type testTally struct {
 	mu      sync.Mutex
 	partial []byte
-	body    bytes.Buffer
+	body    *proc.CappedBuffer
 	tests   int
 	fails   int
+}
+
+func newTestTally() *testTally {
+	// 人类可读的测试日志只用于失败摘要，头尾各留 256KB 足够定位问题；
+	// 统计用例数不依赖这段文本，所以截断不影响 TestsRun / TestsFailed。
+	return &testTally{body: proc.NewCappedBuffer(256<<10, 256<<10)}
 }
 
 func (t *testTally) Write(p []byte) (int, error) {
@@ -190,7 +208,7 @@ func (t *testTally) handle(line []byte) {
 	}
 	if err := json.Unmarshal(line, &ev); err != nil {
 		t.body.Write(line)
-		t.body.WriteByte('\n')
+		t.body.WriteString("\n")
 		return
 	}
 	if ev.Output != "" {
@@ -274,7 +292,7 @@ func summarize(out string) string {
 	}
 	body := strings.Join(key, "\n")
 	if len(body) > 6000 {
-		body = body[:6000] + "\n...（验证输出已截断）"
+		body = textutil.Cut(body, 6000) + "\n...（验证输出已截断）"
 	}
 	return body
 }

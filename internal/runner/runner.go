@@ -263,7 +263,9 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 
 	defer func() {
 		if rec := recover(); rec != nil {
-			r.fail(runCtx, task.ID, fmt.Sprintf("执行 panic: %v", rec))
+			if perr := r.fail(runCtx, task.ID, fmt.Sprintf("执行 panic: %v", rec)); perr != nil {
+				log.Printf("[%s] 任务 %s panic 后落库失败: %v", r.d.Cfg.InstanceID, task.ID, perr)
+			}
 		}
 	}()
 
@@ -321,17 +323,25 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 			KeepOnFailure: true,
 			StillValid:    r.stillPending(task.ID),
 			OnEvent: func(ev agent.Event) {
-				// 先广播再落库：实时性优先，落库慢一点不影响客户端观感
-				if pubErr := r.d.Bus.Publish(runCtx, task.ID, ev); pubErr != nil {
-					log.Printf("[%s] 推送事件失败（任务 %s seq=%d）: %v", r.d.Cfg.InstanceID, task.ID, ev.Seq, pubErr)
-				}
-				_ = r.d.Store.AppendStep(runCtx, &store.Step{
+				// 先落库拿到 task_step.id，再广播：SSE 的 id 与回放共用同一个值，
+				// 客户端（以及服务端自己的回放）才能可靠去重。
+				// 落库失败也照常广播——实时性优先，这条只是没有 id，重连时靠回放补。
+				step := &store.Step{
 					TaskID:   task.ID,
 					Seq:      ev.Seq,
 					Kind:     ev.Kind,
 					ToolName: ev.Tool,
 					Content:  ev.Content,
-				})
+				}
+				if err := r.d.Store.AppendStep(runCtx, step); err != nil {
+					log.Printf("[%s] 写入步骤失败（任务 %s seq=%d）: %v",
+						r.d.Cfg.InstanceID, task.ID, ev.Seq, err)
+				} else {
+					ev.ID = step.ID
+				}
+				if pubErr := r.d.Bus.Publish(runCtx, task.ID, ev); pubErr != nil {
+					log.Printf("[%s] 推送事件失败（任务 %s seq=%d）: %v", r.d.Cfg.InstanceID, task.ID, ev.Seq, pubErr)
+				}
 			},
 		})
 	}
@@ -349,11 +359,9 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 		// 调用方取消不是失败：记成 failed 会污染成功率统计，
 		// 而且下次有人看统计时会以为这条是真跑挂了。
 		if canceledByCaller.Load() {
-			r.markCanceled(runCtx, task)
-			return nil
+			return r.markCanceled(runCtx, task)
 		}
-		r.fail(runCtx, task.ID, err.Error())
-		return nil
+		return r.fail(runCtx, task.ID, err.Error())
 	}
 
 	// 取消信号与任务完成擦肩而过的情况：结果已经拿到，就按结果写。
@@ -394,7 +402,11 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 		task.Status = store.StatusFailed
 		task.Error = rep.Verify.Output
 	}
-	_ = r.d.Store.UpdateTask(wctx, task)
+	// 终态写不进去就不能假装成功：任务会永远停在 running，而消息已经 ack。
+	// 返回 error 让队列把它转入死信，至少有人能看到。
+	if err := r.persistTerminal(wctx, task); err != nil {
+		return fmt.Errorf("写入任务 %s 终态失败: %w", task.ID, err)
+	}
 
 	slog.InfoContext(runCtx, "task.done",
 		slog.String("instance", r.d.Cfg.InstanceID),
@@ -407,6 +419,7 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 		slog.Int("changed_lines", task.ChangedLines),
 		slog.Int("total_tokens", task.TotalTokens),
 		slog.Int64("cost_micros", task.CostMicros),
+		slog.Bool("usage_known", rep.UsageKnown),
 		slog.Int64("duration_ms", time.Since(start).Milliseconds()),
 	)
 	r.mx.tasks.Inc("status", string(task.Status))
@@ -416,17 +429,41 @@ func (r *Runner) Handle(ctx context.Context, job queue.Job) error {
 	return nil
 }
 
-func (r *Runner) fail(ctx context.Context, taskID, msg string) {
+// persistTerminal 写任务终态。失败重试一次：一次 DB 抖动不该让任务永远停在
+// running；两次都失败就返回错误，让队列把消息转入死信，至少能被看到。
+func (r *Runner) persistTerminal(ctx context.Context, task *store.Task) error {
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		if err = r.d.Store.UpdateTask(ctx, task); err == nil {
+			return nil
+		}
+		if attempt == 0 {
+			select {
+			case <-ctx.Done():
+				return err
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+	log.Printf("[%s] 写入任务 %s 终态失败（任务可能停留在旧状态）: %v",
+		r.d.Cfg.InstanceID, task.ID, err)
+	return err
+}
+
+func (r *Runner) fail(ctx context.Context, taskID, msg string) error {
 	wctx, cancel := writeCtx(ctx)
 	defer cancel()
 
 	task, err := r.d.Store.GetTask(wctx, taskID)
 	if err != nil {
-		return
+		log.Printf("[%s] 任务 %s 失败后读取任务记录失败: %v", r.d.Cfg.InstanceID, taskID, err)
+		return fmt.Errorf("读取任务 %s 失败: %w", taskID, err)
 	}
 	task.Status = store.StatusFailed
 	task.Error = msg
-	_ = r.d.Store.UpdateTask(wctx, task)
+	if err := r.persistTerminal(wctx, task); err != nil {
+		return fmt.Errorf("写入任务 %s 失败状态失败: %w", taskID, err)
+	}
 	_ = r.d.Bus.Publish(wctx, taskID, agent.Event{Kind: "error", Content: msg})
 	r.mx.tasks.Inc("status", string(store.StatusFailed))
 	slog.ErrorContext(wctx, "task.failed",
@@ -434,6 +471,7 @@ func (r *Runner) fail(ctx context.Context, taskID, msg string) {
 		slog.String("task_id", taskID),
 		slog.String("reason", msg),
 	)
+	return nil
 }
 
 // verifyTask 只跑验证：不建 worktree、不改任何文件，所以不抢仓库锁。
@@ -513,18 +551,21 @@ func clipText(s string, max int) string {
 //
 // 不复用 fail()：取消不是失败。任务确实没跑完，但它不是「出错了」——
 // 混进失败率里会让统计和排查都变味。
-func (r *Runner) markCanceled(ctx context.Context, task *store.Task) {
+func (r *Runner) markCanceled(ctx context.Context, task *store.Task) error {
 	wctx, cancel := writeCtx(ctx)
 	defer cancel()
 
 	task.Status = store.StatusCanceled
 	task.Error = "调用方取消"
-	_ = r.d.Store.UpdateTask(wctx, task)
+	if err := r.persistTerminal(wctx, task); err != nil {
+		return fmt.Errorf("写入任务 %s 取消状态失败: %w", task.ID, err)
+	}
 	r.mx.tasks.Inc("status", string(store.StatusCanceled))
 	slog.WarnContext(wctx, "task.canceled",
 		slog.String("instance", r.d.Cfg.InstanceID),
 		slog.String("task_id", task.ID),
 	)
+	return nil
 }
 
 // writeCtx 返回一个不会被任务取消影响、但仍有超时的 context。
