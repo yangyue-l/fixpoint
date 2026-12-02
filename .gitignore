@@ -26,6 +26,12 @@ eval/*.json
 # 本地临时目录（worktree 检出点）
 .codebug-worktrees/
 
+# 本地工作记录（含本机环境描述，不入库）
+.workbuddy/
+
+# 变更日志只留本地，不对外发布
+CHANGELOG.md
+
 # 编辑器 / 系统
 .idea/
 .vscode/
