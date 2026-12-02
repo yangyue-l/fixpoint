@@ -511,14 +511,14 @@ func (r *Runner) resumePrompt(ctx context.Context, task *store.Task, problem str
 	}
 
 	var sb strings.Builder
-	sb.WriteString(problem)
-	sb.WriteString("\n\n## 上一次尝试（续跑）\n")
-	fmt.Fprintf(&sb, "上一次尝试卡在 %s 阶段，没有通过验收。\n", prev.Stage)
+	_, _ = sb.WriteString(problem)
+	_, _ = sb.WriteString("\n\n## 上一次尝试（续跑）\n")
+	_, _ = fmt.Fprintf(&sb, "上一次尝试卡在 %s 阶段，没有通过验收。\n", prev.Stage)
 	if e := strings.TrimSpace(prev.Error); e != "" {
-		sb.WriteString("上次的失败信息：\n```\n" + clipText(e, 1200) + "\n```\n")
+		_, _ = sb.WriteString("上次的失败信息：\n```\n" + clipText(e, 1200) + "\n```\n")
 	}
-	sb.WriteString("\n工作区里保留着上次的改动，请在此基础上继续，不要从头重来。\n")
-	sb.WriteString("如果你判断上次的方向是错的，先用 git diff 看清已经改了什么，回退这些改动再换思路。\n")
+	_, _ = sb.WriteString("\n工作区里保留着上次的改动，请在此基础上继续，不要从头重来。\n")
+	_, _ = sb.WriteString("如果你判断上次的方向是错的，先用 git diff 看清已经改了什么，回退这些改动再换思路。\n")
 	return sb.String()
 }
 

@@ -28,11 +28,11 @@ func main() {
 	config.LoadDotEnv(".env") // 本地凭据只放 .env，不入库
 	cfg, err := config.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "错误：加载配置失败: %v\n", err)
+		_, _ = fmt.Fprintf(os.Stderr, "错误：加载配置失败: %v\n", err)
 		os.Exit(2)
 	}
 	if err := cfg.Validate(); err != nil {
-		fmt.Fprintln(os.Stderr, "错误：未设置 OPENAI_API_KEY")
+		_, _ = fmt.Fprintln(os.Stderr, "错误：未设置 OPENAI_API_KEY")
 		os.Exit(2)
 	}
 
@@ -50,7 +50,7 @@ func main() {
 	case "-h", "--help", "help":
 		usage()
 	default:
-		fmt.Fprintf(os.Stderr, "未知命令: %s\n\n", os.Args[1])
+		_, _ = fmt.Fprintf(os.Stderr, "未知命令: %s\n\n", os.Args[1])
 		usage()
 		code = 2
 	}
@@ -70,7 +70,7 @@ func runFix(ctx context.Context, fixer *runner.Fixer, args []string) int {
 	_ = fs.Parse(args)
 
 	if strings.TrimSpace(*problem) == "" {
-		fmt.Fprintln(os.Stderr, "错误：-problem 必填")
+		_, _ = fmt.Fprintln(os.Stderr, "错误：-problem 必填")
 		return 2
 	}
 
@@ -86,7 +86,7 @@ func runFix(ctx context.Context, fixer *runner.Fixer, args []string) int {
 		OnEvent: progress,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "执行失败: %v\n", err)
+		_, _ = fmt.Fprintf(os.Stderr, "执行失败: %v\n", err)
 		return 1
 	}
 
@@ -120,7 +120,7 @@ func runFix(ctx context.Context, fixer *runner.Fixer, args []string) int {
 	// 补丁只有能打回仓库才算闭环。CLI 不替用户做这个动作（改哪个分支、
 	// 要不要提交都是人的决定），但至少要说清下一步怎么走。
 	if rep.OK && strings.TrimSpace(rep.Diff) != "" {
-		fmt.Fprintf(os.Stderr, "\n应用补丁：git apply --ignore-whitespace <文件>（先确认 HEAD 仍是 %s）\n",
+		_, _ = fmt.Fprintf(os.Stderr, "\n应用补丁：git apply --ignore-whitespace <文件>（先确认 HEAD 仍是 %s）\n",
 			shortSHA(rep.BaseCommit))
 	}
 
@@ -142,7 +142,7 @@ func runVerify(ctx context.Context, fixer *runner.Fixer, args []string) int {
 
 	res, err := fixer.VerifyRepo(ctx, *repo)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "验证失败: %v\n", err)
+		_, _ = fmt.Fprintf(os.Stderr, "验证失败: %v\n", err)
 		return 1
 	}
 	if res.OK {
@@ -198,9 +198,9 @@ func formatCost(micros int64) string {
 func progress(ev agent.Event) {
 	switch ev.Kind {
 	case "hint":
-		fmt.Fprintf(os.Stderr, "  · %s\n", ev.Content)
+		_, _ = fmt.Fprintf(os.Stderr, "  · %s\n", ev.Content)
 	case "tool_call":
-		fmt.Fprintf(os.Stderr, "  · %-10s %s\n", ev.Tool, oneLine(ev.Content, 90))
+		_, _ = fmt.Fprintf(os.Stderr, "  · %-10s %s\n", ev.Tool, oneLine(ev.Content, 90))
 	}
 }
 
@@ -214,7 +214,7 @@ func oneLine(s string, max int) string {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `fixpoint —— 自动定位并修复 Go 项目 bug
+	_, _ = fmt.Fprint(os.Stderr, `fixpoint —— 自动定位并修复 Go 项目 bug
 
 用法:
   cr fix    -repo <路径> -problem "<问题描述>" [-max-iter 40] [-allow-test-edit]

@@ -207,12 +207,12 @@ func (t *testTally) handle(line []byte) {
 		Output string `json:"Output"`
 	}
 	if err := json.Unmarshal(line, &ev); err != nil {
-		t.body.Write(line)
-		t.body.WriteString("\n")
+		_, _ = t.body.Write(line)
+		_, _ = t.body.WriteString("\n")
 		return
 	}
 	if ev.Output != "" {
-		t.body.WriteString(ev.Output)
+		_, _ = t.body.WriteString(ev.Output)
 	}
 	// 只数叶子用例：子测试通过会同时让父用例 pass，按 Test 非空统计会重复计一次。
 	if ev.Test == "" || strings.Contains(ev.Test, "/") {

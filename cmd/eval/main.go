@@ -67,7 +67,7 @@ func main() {
 
 	var results []outcome
 	row := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(row, "用例\t结果\t轮次\t耗时\t用例数\t改动\ttokens\t成本")
+	_, _ = fmt.Fprintln(row, "用例\t结果\t轮次\t耗时\t用例数\t改动\ttokens\t成本")
 	for _, c := range caseDirs {
 		for i := 0; i < *repeat; i++ {
 			name := filepath.Base(c)
@@ -76,7 +76,7 @@ func main() {
 			}
 			out := runOne(context.Background(), fixer, c, name, *maxIter, *timeout)
 			results = append(results, out)
-			fmt.Fprintf(row, "%s\t%s\t%d\t%s\t%d\t%d 文件/%d 行\t%s\t%s\n",
+			_, _ = fmt.Fprintf(row, "%s\t%s\t%d\t%s\t%d\t%d 文件/%d 行\t%s\t%s\n",
 				out.Name, verdictText(out), out.Steps, ms(float64(out.ElapsedMS)),
 				out.TestsRun, out.ChangedFiles, out.ChangedLines,
 				formatTokens(out.TotalTokens), formatCost(out.CostMicros))
@@ -84,7 +84,7 @@ func main() {
 			// 失败原因单独打到 stderr：表格里塞不下，但排查时必须看得到。
 			// 只打印摘要第一行，避免一次失败把整屏刷掉。
 			if !out.OK && out.Output != "" {
-				fmt.Fprintf(os.Stderr, "  [%s] %s: %s\n", out.Name, out.Stage, firstLine(out.Output))
+				_, _ = fmt.Fprintf(os.Stderr, "  [%s] %s: %s\n", out.Name, out.Stage, firstLine(out.Output))
 			}
 		}
 	}
@@ -361,6 +361,6 @@ func formatCost(micros int64) string {
 }
 
 func fatal(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "错误："+format+"\n", args...)
+	_, _ = fmt.Fprintf(os.Stderr, "错误："+format+"\n", args...)
 	os.Exit(2)
 }

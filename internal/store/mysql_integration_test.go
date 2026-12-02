@@ -115,8 +115,8 @@ func splitSQL(s string) []string {
 		if strings.HasPrefix(strings.TrimSpace(line), "--") {
 			continue
 		}
-		b.WriteString(line)
-		b.WriteString("\n")
+		_, _ = b.WriteString(line)
+		_, _ = b.WriteString("\n")
 	}
 	var out []string
 	for _, stmt := range strings.Split(b.String(), ";") {

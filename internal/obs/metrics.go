@@ -209,15 +209,15 @@ func (r *Registry) Export(w io.Writer) {
 			if typ == "" {
 				typ = "untyped"
 			}
-			fmt.Fprintf(w, "# HELP %s %s\n", base, helps[base])
-			fmt.Fprintf(w, "# TYPE %s %s\n", base, typ)
+			_, _ = fmt.Fprintf(w, "# HELP %s %s\n", base, helps[base])
+			_, _ = fmt.Fprintf(w, "# TYPE %s %s\n", base, typ)
 			last = base
 		}
 		if len(s.labels) == 0 {
-			fmt.Fprintf(w, "%s %s\n", s.name, formatValue(s))
+			_, _ = fmt.Fprintf(w, "%s %s\n", s.name, formatValue(s))
 			continue
 		}
-		fmt.Fprintf(w, "%s{%s} %s\n", s.name, formatLabels(s.labels), formatValue(s))
+		_, _ = fmt.Fprintf(w, "%s{%s} %s\n", s.name, formatLabels(s.labels), formatValue(s))
 	}
 }
 
@@ -245,10 +245,10 @@ func formatLabels(labels []string) string {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		b.WriteString(labels[i])
-		b.WriteString(`="`)
-		b.WriteString(EscapeLabel(labels[i+1]))
-		b.WriteString(`"`)
+		_, _ = b.WriteString(labels[i])
+		_, _ = b.WriteString(`="`)
+		_, _ = b.WriteString(EscapeLabel(labels[i+1]))
+		_, _ = b.WriteString(`"`)
 	}
 	return b.String()
 }
@@ -258,14 +258,14 @@ func formatLabels(labels []string) string {
 // 放在这个包里而不是 api 里：worker 也要输出它（worker 不接业务 HTTP，
 // 但它有自己的指标端口）。两边各写一份的话，迟早一边加了字段另一边没加。
 func WriteTaskStats(w io.Writer, succeeded, failed, inflight int64) {
-	fmt.Fprintln(w, "# HELP fixpoint_tasks_total 已结束的任务数（按结果）")
-	fmt.Fprintln(w, "# TYPE fixpoint_tasks_total counter")
-	fmt.Fprintf(w, "fixpoint_tasks_total{status=\"succeeded\"} %d\n", succeeded)
-	fmt.Fprintf(w, "fixpoint_tasks_total{status=\"failed\"} %d\n", failed)
+	_, _ = fmt.Fprintln(w, "# HELP fixpoint_tasks_total 已结束的任务数（按结果）")
+	_, _ = fmt.Fprintln(w, "# TYPE fixpoint_tasks_total counter")
+	_, _ = fmt.Fprintf(w, "fixpoint_tasks_total{status=\"succeeded\"} %d\n", succeeded)
+	_, _ = fmt.Fprintf(w, "fixpoint_tasks_total{status=\"failed\"} %d\n", failed)
 
-	fmt.Fprintln(w, "# HELP fixpoint_tasks_inflight 还没跑完的任务数（pending + running）")
-	fmt.Fprintln(w, "# TYPE fixpoint_tasks_inflight gauge")
-	fmt.Fprintf(w, "fixpoint_tasks_inflight %d\n", inflight)
+	_, _ = fmt.Fprintln(w, "# HELP fixpoint_tasks_inflight 还没跑完的任务数（pending + running）")
+	_, _ = fmt.Fprintln(w, "# TYPE fixpoint_tasks_inflight gauge")
+	_, _ = fmt.Fprintf(w, "fixpoint_tasks_inflight %d\n", inflight)
 }
 
 // WriteInstanceInfo 输出实例身份，值恒为 1。
@@ -273,9 +273,9 @@ func WriteTaskStats(w io.Writer, succeeded, failed, inflight int64) {
 // 多实例联调时最常问的一句是「这个指标是哪个实例的、它连没连 Redis」，
 // 所以把身份做成指标，而不是让人去翻启动日志。
 func WriteInstanceInfo(w io.Writer, labels []string) {
-	fmt.Fprintln(w, "# HELP fixpoint_instance_info 实例信息，值恒为 1")
-	fmt.Fprintln(w, "# TYPE fixpoint_instance_info gauge")
-	fmt.Fprintf(w, "fixpoint_instance_info{%s} 1\n", formatLabels(normalizeLabels(labels)))
+	_, _ = fmt.Fprintln(w, "# HELP fixpoint_instance_info 实例信息，值恒为 1")
+	_, _ = fmt.Fprintln(w, "# TYPE fixpoint_instance_info gauge")
+	_, _ = fmt.Fprintf(w, "fixpoint_instance_info{%s} 1\n", formatLabels(normalizeLabels(labels)))
 }
 
 // EscapeLabel 转义标签值里的反斜杠、引号和换行。
@@ -287,11 +287,11 @@ func EscapeLabel(s string) string {
 	for _, r := range s {
 		switch r {
 		case '\\':
-			b.WriteString(`\\`)
+			_, _ = b.WriteString(`\\`)
 		case '"':
-			b.WriteString(`\"`)
+			_, _ = b.WriteString(`\"`)
 		case '\n':
-			b.WriteString(`\n`)
+			_, _ = b.WriteString(`\n`)
 		default:
 			b.WriteRune(r)
 		}

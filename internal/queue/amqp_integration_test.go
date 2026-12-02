@@ -344,11 +344,13 @@ func TestIntegrationPublishRecoversFromDeadConnection(t *testing.T) {
 	}
 	waitFor := time.Now().Add(5 * time.Second)
 	for {
-		info, err := ch2.QueueInspect(name)
+		// QueueInspect 已弃用，官方建议用 passive 声明确认队列存在并读计数。
+		// passive 的四个布尔参数在「只看不改」的语义下不影响结果。
+		q, err := ch2.QueueDeclarePassive(name, true, false, false, false, nil)
 		if err != nil {
 			t.Fatalf("查询队列失败: %v", err)
 		}
-		if info.Messages >= 1 {
+		if q.Messages >= 1 {
 			break
 		}
 		if time.Now().After(waitFor) {

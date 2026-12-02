@@ -76,7 +76,7 @@ func newSearch(g guard) *baseTool {
 					if !re.MatchString(line) {
 						continue
 					}
-					fmt.Fprintf(&sb, "%s:%d: %s\n", rel, i+1, truncate(strings.TrimRight(line, "\r"), 240))
+					_, _ = fmt.Fprintf(&sb, "%s:%d: %s\n", rel, i+1, truncate(strings.TrimRight(line, "\r"), 240))
 					hits++
 					if hits >= limit {
 						return filepath.SkipAll
@@ -98,7 +98,7 @@ func newSearch(g guard) *baseTool {
 // globToRegexp 把 glob 转成正则，支持 ** 跨目录与 * 单层匹配。
 func globToRegexp(pattern string) *regexp.Regexp {
 	var sb strings.Builder
-	sb.WriteString("^")
+	_, _ = sb.WriteString("^")
 	for i := 0; i < len(pattern); i++ {
 		c := pattern[i]
 		switch c {
@@ -108,12 +108,12 @@ func globToRegexp(pattern string) *regexp.Regexp {
 				if i+1 < len(pattern) && pattern[i+1] == '/' {
 					i++ // **/ 里的斜杠一起吃掉，让 **/x.go 能匹配 x.go
 				}
-				sb.WriteString(".*")
+				_, _ = sb.WriteString(".*")
 			} else {
-				sb.WriteString("[^/]*")
+				_, _ = sb.WriteString("[^/]*")
 			}
 		case '?':
-			sb.WriteString("[^/]")
+			_, _ = sb.WriteString("[^/]")
 		case '.', '+', '(', ')', '|', '[', ']', '{', '}', '^', '$', '\\':
 			sb.WriteByte('\\')
 			sb.WriteByte(c)
@@ -121,7 +121,7 @@ func globToRegexp(pattern string) *regexp.Regexp {
 			sb.WriteByte(c)
 		}
 	}
-	sb.WriteString("$")
+	_, _ = sb.WriteString("$")
 	re, err := regexp.Compile(sb.String())
 	if err != nil {
 		return regexp.MustCompile(`.*`)

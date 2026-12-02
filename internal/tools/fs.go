@@ -59,9 +59,9 @@ func newReadFile(g guard) *baseTool {
 			}
 			end := min(offset-1+limit, len(lines))
 			var sb strings.Builder
-			fmt.Fprintf(&sb, "%s（共 %d 行，展示 %d-%d）\n", g.rel(abs), len(lines), offset, end)
+			_, _ = fmt.Fprintf(&sb, "%s（共 %d 行，展示 %d-%d）\n", g.rel(abs), len(lines), offset, end)
 			for i := offset - 1; i < end; i++ {
-				fmt.Fprintf(&sb, "%6d\t%s\n", i+1, lines[i])
+				_, _ = fmt.Fprintf(&sb, "%6d\t%s\n", i+1, lines[i])
 			}
 			return sb.String(), nil
 		},

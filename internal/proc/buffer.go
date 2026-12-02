@@ -94,10 +94,10 @@ func (b *CappedBuffer) String() string {
 	}
 
 	var sb strings.Builder
-	sb.Write(b.head)
+	_, _ = sb.Write(b.head)
 	if dropped := b.total - int64(len(b.head)) - int64(len(tail)); dropped > 0 {
-		fmt.Fprintf(&sb, "\n...（输出过大，中间省略 %d 字节）\n", dropped)
+		_, _ = fmt.Fprintf(&sb, "\n...（输出过大，中间省略 %d 字节）\n", dropped)
 	}
-	sb.Write(tail)
+	_, _ = sb.Write(tail)
 	return strings.ToValidUTF8(sb.String(), "")
 }

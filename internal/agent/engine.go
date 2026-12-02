@@ -213,7 +213,7 @@ loop:
 				emit(Event{Kind: "think", Content: clip(text, 1200)})
 				// 只保留最后一段表述，中间过程对结论没用
 				summary.Reset()
-				summary.WriteString(text)
+				_, _ = summary.WriteString(text)
 			}
 			// 预算检查放在每轮末尾：刚花掉一笔，才知道还能不能继续。
 			// 用 >= 而不是 >：等于上限时再跑一轮必然超支。
@@ -400,32 +400,32 @@ func (e *Engine) buildAgent(ctx context.Context, workDir string, maxIter int, al
 
 func buildUserPrompt(problem string, hints []Hint) string {
 	var sb strings.Builder
-	sb.WriteString("请修复下面这个问题。当前工作目录就是待修复的仓库根目录。\n\n")
-	sb.WriteString("## 问题描述\n")
-	sb.WriteString(strings.TrimSpace(problem))
-	sb.WriteString("\n\n")
+	_, _ = sb.WriteString("请修复下面这个问题。当前工作目录就是待修复的仓库根目录。\n\n")
+	_, _ = sb.WriteString("## 问题描述\n")
+	_, _ = sb.WriteString(strings.TrimSpace(problem))
+	_, _ = sb.WriteString("\n\n")
 
 	if len(hints) > 0 {
-		sb.WriteString("## 历史相似案例（仅供参照）\n")
-		sb.WriteString("下面这些是以前修好的类似问题，可能来自**别的仓库**。\n")
-		sb.WriteString("可以参考定位思路，但不要照抄补丁——仓库不同、代码不同，照抄必然错。\n")
-		sb.WriteString("动手前必须自己读一遍当前代码确认。\n\n")
+		_, _ = sb.WriteString("## 历史相似案例（仅供参照）\n")
+		_, _ = sb.WriteString("下面这些是以前修好的类似问题，可能来自**别的仓库**。\n")
+		_, _ = sb.WriteString("可以参考定位思路，但不要照抄补丁——仓库不同、代码不同，照抄必然错。\n")
+		_, _ = sb.WriteString("动手前必须自己读一遍当前代码确认。\n\n")
 		for i, h := range hints {
-			fmt.Fprintf(&sb, "### 案例 %d（相似度 %.2f）\n", i+1, h.Score)
-			sb.WriteString("问题：" + clip(strings.TrimSpace(h.Problem), 400) + "\n\n")
+			_, _ = fmt.Fprintf(&sb, "### 案例 %d（相似度 %.2f）\n", i+1, h.Score)
+			_, _ = sb.WriteString("问题：" + clip(strings.TrimSpace(h.Problem), 400) + "\n\n")
 			if s := strings.TrimSpace(h.Summary); s != "" {
-				sb.WriteString("当时的结论：" + clip(s, 400) + "\n\n")
+				_, _ = sb.WriteString("当时的结论：" + clip(s, 400) + "\n\n")
 			}
 			if d := strings.TrimSpace(h.Diff); d != "" {
-				sb.WriteString("当时的补丁：\n```diff\n" + clip(d, 1200) + "\n```\n\n")
+				_, _ = sb.WriteString("当时的补丁：\n```diff\n" + clip(d, 1200) + "\n```\n\n")
 			}
 		}
 	}
 
-	sb.WriteString("## 验收要求\n")
-	sb.WriteString("- go build ./... 通过\n")
-	sb.WriteString("- go test ./... 通过\n")
-	sb.WriteString("- 只改业务代码，不要动测试文件\n")
+	_, _ = sb.WriteString("## 验收要求\n")
+	_, _ = sb.WriteString("- go build ./... 通过\n")
+	_, _ = sb.WriteString("- go test ./... 通过\n")
+	_, _ = sb.WriteString("- 只改业务代码，不要动测试文件\n")
 	return sb.String()
 }
 
