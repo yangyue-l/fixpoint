@@ -5,7 +5,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/liu/codebug/internal/config"
+	"github.com/liu/fixpoint/internal/config"
 )
 
 // TestBuildUserPromptWithoutHints 覆盖没有历史案例时的 prompt。

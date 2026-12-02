@@ -17,7 +17,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 
-	"github.com/liu/codebug/internal/textutil"
+	"github.com/liu/fixpoint/internal/textutil"
 )
 
 // guard 把一切路径限制在作业目录内。

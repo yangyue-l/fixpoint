@@ -69,7 +69,7 @@ type Foo interface {
 - `rdb == nil` → 返回 local 实现，并 `log.Println("未配置 REDIS_ADDR：...退化为进程内实现")`
 - 连不上 → 如果是正确性依赖就 `return nil, err`，是增强就降级并告警
 
-最后把它加进 `/healthz` 与 `codebug_instance_info` 的字段里，不然排障时看不到它。
+最后把它加进 `/healthz` 与 `fixpoint_instance_info` 的字段里，不然排障时看不到它。
 
 ---
 

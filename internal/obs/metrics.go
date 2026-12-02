@@ -258,14 +258,14 @@ func formatLabels(labels []string) string {
 // 放在这个包里而不是 api 里：worker 也要输出它（worker 不接业务 HTTP，
 // 但它有自己的指标端口）。两边各写一份的话，迟早一边加了字段另一边没加。
 func WriteTaskStats(w io.Writer, succeeded, failed, inflight int64) {
-	fmt.Fprintln(w, "# HELP codebug_tasks_total 已结束的任务数（按结果）")
-	fmt.Fprintln(w, "# TYPE codebug_tasks_total counter")
-	fmt.Fprintf(w, "codebug_tasks_total{status=\"succeeded\"} %d\n", succeeded)
-	fmt.Fprintf(w, "codebug_tasks_total{status=\"failed\"} %d\n", failed)
+	fmt.Fprintln(w, "# HELP fixpoint_tasks_total 已结束的任务数（按结果）")
+	fmt.Fprintln(w, "# TYPE fixpoint_tasks_total counter")
+	fmt.Fprintf(w, "fixpoint_tasks_total{status=\"succeeded\"} %d\n", succeeded)
+	fmt.Fprintf(w, "fixpoint_tasks_total{status=\"failed\"} %d\n", failed)
 
-	fmt.Fprintln(w, "# HELP codebug_tasks_inflight 还没跑完的任务数（pending + running）")
-	fmt.Fprintln(w, "# TYPE codebug_tasks_inflight gauge")
-	fmt.Fprintf(w, "codebug_tasks_inflight %d\n", inflight)
+	fmt.Fprintln(w, "# HELP fixpoint_tasks_inflight 还没跑完的任务数（pending + running）")
+	fmt.Fprintln(w, "# TYPE fixpoint_tasks_inflight gauge")
+	fmt.Fprintf(w, "fixpoint_tasks_inflight %d\n", inflight)
 }
 
 // WriteInstanceInfo 输出实例身份，值恒为 1。
@@ -273,9 +273,9 @@ func WriteTaskStats(w io.Writer, succeeded, failed, inflight int64) {
 // 多实例联调时最常问的一句是「这个指标是哪个实例的、它连没连 Redis」，
 // 所以把身份做成指标，而不是让人去翻启动日志。
 func WriteInstanceInfo(w io.Writer, labels []string) {
-	fmt.Fprintln(w, "# HELP codebug_instance_info 实例信息，值恒为 1")
-	fmt.Fprintln(w, "# TYPE codebug_instance_info gauge")
-	fmt.Fprintf(w, "codebug_instance_info{%s} 1\n", formatLabels(normalizeLabels(labels)))
+	fmt.Fprintln(w, "# HELP fixpoint_instance_info 实例信息，值恒为 1")
+	fmt.Fprintln(w, "# TYPE fixpoint_instance_info gauge")
+	fmt.Fprintf(w, "fixpoint_instance_info{%s} 1\n", formatLabels(normalizeLabels(labels)))
 }
 
 // EscapeLabel 转义标签值里的反斜杠、引号和换行。

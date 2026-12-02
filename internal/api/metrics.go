@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/liu/codebug/internal/obs"
+	"github.com/liu/fixpoint/internal/obs"
 )
 
 // httpMetrics 是 API 侧的指标句柄。
@@ -23,8 +23,8 @@ func newHTTPMetrics(reg *obs.Registry) *httpMetrics {
 	}
 	return &httpMetrics{
 		reg:      reg,
-		requests: reg.Counter("codebug_http_requests_total", "HTTP 请求总数（按方法/路由/状态码）"),
-		duration: reg.Summary("codebug_http_request_duration_seconds", "HTTP 请求耗时"),
+		requests: reg.Counter("fixpoint_http_requests_total", "HTTP 请求总数（按方法/路由/状态码）"),
+		duration: reg.Summary("fixpoint_http_request_duration_seconds", "HTTP 请求耗时"),
 	}
 }
 

@@ -60,7 +60,7 @@ func NewOllama(ctx context.Context, opt OllamaOptions) (*Ollama, error) {
 	// 探测请求可能赶上模型冷加载，给足时间
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	vec, err := o.Embed(probeCtx, "codebug 向量维度探测")
+	vec, err := o.Embed(probeCtx, "fixpoint 向量维度探测")
 	if err != nil {
 		return nil, fmt.Errorf("连接 Ollama 失败（模型 %s）: %w", opt.Model, err)
 	}

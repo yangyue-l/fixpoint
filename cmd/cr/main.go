@@ -1,4 +1,4 @@
-// Command cr 是 codebug 的命令行客户端。
+// Command cr 是 fixpoint 的命令行客户端。
 //
 // 它和 HTTP 服务、MCP Server 共用同一个执行内核（runner.Fixer）：
 // 同样的仓库锁、同样的历史案例召回、同样的验证判定。
@@ -13,10 +13,10 @@ import (
 	"os/signal"
 	"strings"
 
-	"github.com/liu/codebug/internal/agent"
-	"github.com/liu/codebug/internal/app"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/runner"
+	"github.com/liu/fixpoint/internal/agent"
+	"github.com/liu/fixpoint/internal/app"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/runner"
 )
 
 func main() {
@@ -214,7 +214,7 @@ func oneLine(s string, max int) string {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `codebug —— 自动定位并修复 Go 项目 bug
+	fmt.Fprint(os.Stderr, `fixpoint —— 自动定位并修复 Go 项目 bug
 
 用法:
   cr fix    -repo <路径> -problem "<问题描述>" [-max-iter 40] [-allow-test-edit]

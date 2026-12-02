@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liu/codebug/internal/agent"
-	"github.com/liu/codebug/internal/cases"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/coord"
-	"github.com/liu/codebug/internal/verify"
+	"github.com/liu/fixpoint/internal/agent"
+	"github.com/liu/fixpoint/internal/cases"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/coord"
+	"github.com/liu/fixpoint/internal/verify"
 )
 
 // fakeEngine 记录引擎收到的入参，并返回预设结果。

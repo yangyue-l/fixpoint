@@ -21,15 +21,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/liu/codebug/internal/agent"
-	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/cases"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/coord"
-	"github.com/liu/codebug/internal/obs"
-	"github.com/liu/codebug/internal/queue"
-	"github.com/liu/codebug/internal/store"
-	"github.com/liu/codebug/internal/workspace"
+	"github.com/liu/fixpoint/internal/agent"
+	"github.com/liu/fixpoint/internal/broker"
+	"github.com/liu/fixpoint/internal/cases"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/coord"
+	"github.com/liu/fixpoint/internal/obs"
+	"github.com/liu/fixpoint/internal/queue"
+	"github.com/liu/fixpoint/internal/store"
+	"github.com/liu/fixpoint/internal/workspace"
 )
 
 // taskTimeout 是单次任务的硬上限。agent 会自己控制轮数，
@@ -74,8 +74,8 @@ func New(d Deps) *Runner {
 		d:  d,
 		fx: NewFixer(d.Engine, d.Locker, d.Cases, d.Cfg),
 		mx: &runMetrics{
-			tasks:  d.Metrics.Counter("codebug_worker_tasks_total", "worker 处理完的任务数（按结果）"),
-			active: d.Metrics.Gauge("codebug_worker_tasks_active", "worker 正在处理的任务数"),
+			tasks:  d.Metrics.Counter("fixpoint_worker_tasks_total", "worker 处理完的任务数（按结果）"),
+			active: d.Metrics.Gauge("fixpoint_worker_tasks_active", "worker 正在处理的任务数"),
 		},
 	}
 }

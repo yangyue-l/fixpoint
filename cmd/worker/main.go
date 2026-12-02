@@ -23,9 +23,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/liu/codebug/internal/app"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/obs"
+	"github.com/liu/fixpoint/internal/app"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/obs"
 )
 
 func main() {

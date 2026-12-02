@@ -7,10 +7,10 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/liu/codebug/internal/agent"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/coord"
-	"github.com/liu/codebug/internal/runner"
+	"github.com/liu/fixpoint/internal/agent"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/coord"
+	"github.com/liu/fixpoint/internal/runner"
 )
 
 // TestToolsRegistered 用内存传输跑一遍真实握手 + 工具枚举。

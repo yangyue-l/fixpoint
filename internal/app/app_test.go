@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/liu/codebug/internal/config"
+	"github.com/liu/fixpoint/internal/config"
 )
 
 // TestBuildKeysModes 覆盖密钥装配的三条分支。

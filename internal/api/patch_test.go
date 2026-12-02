@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/store"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/store"
 )
 
 // gitIn 在 dir 里跑一条 git 命令，失败即结束用例。

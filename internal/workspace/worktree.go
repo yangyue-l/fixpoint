@@ -38,7 +38,7 @@ func Abs(p string) (string, error) {
 }
 
 // worktreePrefix 是临时工作区目录的统一前缀，sweep 靠它识别遗留物。
-const worktreePrefix = "codebug-wt-"
+const worktreePrefix = "fixpoint-wt-"
 
 // Open 在 repoRoot 的 HEAD 上创建隔离工作区，目录名随机。
 func Open(ctx context.Context, repoRoot string) (*Workspace, error) {

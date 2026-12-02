@@ -85,7 +85,7 @@ func TestYAMLMissingFieldsKeepDefaults(t *testing.T) {
 	if !cfg.Worker {
 		t.Error("未写 worker 应保留默认 true")
 	}
-	if cfg.QueueName != "codebug.tasks" {
+	if cfg.QueueName != "fixpoint.tasks" {
 		t.Errorf("未写 queue_name 应保留默认值，实际 %q", cfg.QueueName)
 	}
 }

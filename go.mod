@@ -1,4 +1,4 @@
-module github.com/liu/codebug
+module github.com/liu/fixpoint
 
 go 1.26.4
 

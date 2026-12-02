@@ -9,11 +9,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/liu/codebug/internal/auth"
+	"github.com/liu/fixpoint/internal/auth"
 )
 
 // ctxKeyIdentity 是 gin.Context 里存放调用方身份的键。
-const ctxKeyIdentity = "codebug.identity"
+const ctxKeyIdentity = "fixpoint.identity"
 
 // identityFrom 取出当前请求的调用方身份。鉴权关闭时返回 false。
 func identityFrom(c *gin.Context) (auth.Key, bool) {
@@ -50,7 +50,7 @@ func (s *Server) authMiddleware() gin.HandlerFunc {
 		key, ok := s.keys.Lookup(extractSecret(c))
 		if !ok {
 			// 401 而不是 403：调用方还没证明自己是谁
-			c.Header("WWW-Authenticate", `Bearer realm="codebug"`)
+			c.Header("WWW-Authenticate", `Bearer realm="fixpoint"`)
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "缺少或无效的 API Key"})
 			return
 		}

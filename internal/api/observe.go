@@ -8,12 +8,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
-	"github.com/liu/codebug/internal/obs"
+	"github.com/liu/fixpoint/internal/obs"
 )
 
 // ctxKeyRequestID 是 gin.Context 里存放请求 ID 的键（同时也会进 request context，
 // 供日志 handler 读取）。
-const ctxKeyRequestID = "codebug.request_id"
+const ctxKeyRequestID = "fixpoint.request_id"
 
 // requestIDMiddleware 给每个请求分配一个可追踪的 ID。
 //

@@ -6,12 +6,12 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/cases"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/coord"
-	"github.com/liu/codebug/internal/queue"
-	"github.com/liu/codebug/internal/store"
+	"github.com/liu/fixpoint/internal/broker"
+	"github.com/liu/fixpoint/internal/cases"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/coord"
+	"github.com/liu/fixpoint/internal/queue"
+	"github.com/liu/fixpoint/internal/store"
 	"time"
 )
 

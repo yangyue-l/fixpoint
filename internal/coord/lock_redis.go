@@ -38,7 +38,7 @@ type RedisLocker struct {
 // NewRedis 创建 Redis 锁。prefix 需与事件总线一致，便于按项目隔离。
 func NewRedisLocker(rdb *redis.Client, prefix string) *RedisLocker {
 	if prefix == "" {
-		prefix = "codebug"
+		prefix = "fixpoint"
 	}
 	return &RedisLocker{rdb: rdb, prefix: prefix}
 }

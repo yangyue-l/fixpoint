@@ -58,7 +58,7 @@ func ApplyPatch(ctx context.Context, repoRoot, patch string) (ApplyResult, error
 		return ApplyResult{}, fmt.Errorf("补丁为空")
 	}
 
-	f, err := os.CreateTemp("", "codebug-*.patch")
+	f, err := os.CreateTemp("", "fixpoint-*.patch")
 	if err != nil {
 		return ApplyResult{}, fmt.Errorf("创建临时补丁文件失败: %w", err)
 	}

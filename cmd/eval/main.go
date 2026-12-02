@@ -25,11 +25,11 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/liu/codebug/internal/agent"
-	"github.com/liu/codebug/internal/cases"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/coord"
-	"github.com/liu/codebug/internal/runner"
+	"github.com/liu/fixpoint/internal/agent"
+	"github.com/liu/fixpoint/internal/cases"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/coord"
+	"github.com/liu/fixpoint/internal/runner"
 )
 
 func main() {
@@ -154,7 +154,7 @@ func runOne(ctx context.Context, fx *runner.Fixer, src, name string, maxIter int
 		return outcome{Name: name, Error: "读取 problem.txt 失败: " + err.Error()}
 	}
 
-	tmp, err := os.MkdirTemp("", "codebug-eval-")
+	tmp, err := os.MkdirTemp("", "fixpoint-eval-")
 	if err != nil {
 		return outcome{Name: name, Error: "创建临时目录失败: " + err.Error()}
 	}
@@ -271,7 +271,7 @@ func initRepo(ctx context.Context, dir string) error {
 	steps := [][]string{
 		{"init", "-q"},
 		{"add", "-A"},
-		{"-c", "user.name=codebug-eval", "-c", "user.email=eval@localhost", "commit", "-q", "-m", "fixture: 初始状态（含 bug）"},
+		{"-c", "user.name=fixpoint-eval", "-c", "user.email=eval@localhost", "commit", "-q", "-m", "fixture: 初始状态（含 bug）"},
 	}
 	for _, args := range steps {
 		cmd := exec.CommandContext(ctx, "git", args...)

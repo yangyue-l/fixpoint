@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/liu/codebug/internal/proc"
-	"github.com/liu/codebug/internal/textutil"
+	"github.com/liu/fixpoint/internal/proc"
+	"github.com/liu/fixpoint/internal/textutil"
 )
 
 // Result 是一次完整验证的结论。
@@ -61,7 +61,7 @@ func Run(ctx context.Context, dir string, timeout time.Duration) Result {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	outDir, err := os.MkdirTemp("", "codebug-build-")
+	outDir, err := os.MkdirTemp("", "fixpoint-build-")
 	if err != nil {
 		return Result{
 			Stage:   "build",

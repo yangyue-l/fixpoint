@@ -4,7 +4,7 @@ import (
 	"context"
 	"sync"
 
-	"github.com/liu/codebug/internal/agent"
+	"github.com/liu/fixpoint/internal/agent"
 )
 
 // Local 是进程内实现，单实例可用。

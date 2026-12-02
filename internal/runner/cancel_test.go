@@ -5,13 +5,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liu/codebug/internal/agent"
-	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/coord"
-	"github.com/liu/codebug/internal/queue"
-	"github.com/liu/codebug/internal/store"
-	"github.com/liu/codebug/internal/verify"
+	"github.com/liu/fixpoint/internal/agent"
+	"github.com/liu/fixpoint/internal/broker"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/coord"
+	"github.com/liu/fixpoint/internal/queue"
+	"github.com/liu/fixpoint/internal/store"
+	"github.com/liu/fixpoint/internal/verify"
 )
 
 // blockingEngine 模拟一个正在跑的任务：进入 Fix 后一直等 ctx 被取消。

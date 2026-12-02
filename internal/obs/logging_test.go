@@ -82,7 +82,7 @@ func TestBridgeConvertsStdlibLog(t *testing.T) {
 	var buf bytes.Buffer
 	b := &bridge{logger: slog.New(slog.NewJSONHandler(&buf, nil))}
 
-	if _, err := b.Write([]byte("[codebug] 任务 t1 完成\n")); err != nil {
+	if _, err := b.Write([]byte("[fixpoint] 任务 t1 完成\n")); err != nil {
 		t.Fatalf("写入失败: %v", err)
 	}
 
@@ -90,7 +90,7 @@ func TestBridgeConvertsStdlibLog(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
 		t.Fatalf("桥接后不是合法 JSON: %v\n%s", err, buf.String())
 	}
-	if rec["msg"] != "[codebug] 任务 t1 完成" {
+	if rec["msg"] != "[fixpoint] 任务 t1 完成" {
 		t.Fatalf("消息内容不对: %v", rec["msg"])
 	}
 	if rec["level"] != "INFO" {

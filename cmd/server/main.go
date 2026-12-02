@@ -1,4 +1,4 @@
-// Command server 是 codebug 的 HTTP 服务入口。
+// Command server 是 fixpoint 的 HTTP 服务入口。
 //
 // 它把 agent 内核包成异步任务平台：提交任务立即返回 202 并投递队列，
 // 执行过程通过 SSE 推流，结果与指标落库。
@@ -18,10 +18,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/liu/codebug/internal/api"
-	"github.com/liu/codebug/internal/app"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/obs"
+	"github.com/liu/fixpoint/internal/api"
+	"github.com/liu/fixpoint/internal/app"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/obs"
 )
 
 func main() {

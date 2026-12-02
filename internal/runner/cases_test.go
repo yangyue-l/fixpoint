@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liu/codebug/internal/agent"
-	"github.com/liu/codebug/internal/cases"
-	"github.com/liu/codebug/internal/config"
+	"github.com/liu/fixpoint/internal/agent"
+	"github.com/liu/fixpoint/internal/cases"
+	"github.com/liu/fixpoint/internal/config"
 )
 
 // fakeCases 是可编程的案例库桩。

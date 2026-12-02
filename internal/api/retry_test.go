@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/liu/codebug/internal/store"
+	"github.com/liu/fixpoint/internal/store"
 )
 
 // TestRetryTask 覆盖续跑主路径：新建一条任务、指向链的第一次尝试、带上补充说明。

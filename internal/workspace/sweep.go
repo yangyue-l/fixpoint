@@ -30,7 +30,7 @@ func Sweep(ctx context.Context, root string, minAge time.Duration) (int, error) 
 	removed := 0
 
 	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "codebug-wt-") {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "fixpoint-wt-") {
 			continue
 		}
 		dir := filepath.Join(root, e.Name())
@@ -67,7 +67,7 @@ func Sweep(ctx context.Context, root string, minAge time.Duration) (int, error) 
 //
 // worktree 里的 .git 是个文件而不是目录，内容形如：
 //
-//	gitdir: D:/code/foo/.git/worktrees/codebug-wt-123456
+//	gitdir: D:/code/foo/.git/worktrees/fixpoint-wt-123456
 //
 // 往上两级去掉 worktrees/<name> 就是 .git 目录，再上一级就是仓库根。
 func repoOf(worktreeDir string) string {

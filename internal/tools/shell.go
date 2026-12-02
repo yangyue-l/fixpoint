@@ -10,7 +10,7 @@ import (
 
 	"github.com/cloudwego/eino/schema"
 
-	"github.com/liu/codebug/internal/proc"
+	"github.com/liu/fixpoint/internal/proc"
 )
 
 type runCmdArgs struct {

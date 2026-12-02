@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/verify"
-	"github.com/liu/codebug/internal/workspace"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/verify"
+	"github.com/liu/fixpoint/internal/workspace"
 )
 
 // initGitRepo 造一个带一次提交的最小仓库，供 Fix 建 worktree。

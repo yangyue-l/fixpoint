@@ -32,7 +32,7 @@ func newTestMilvusWith(t *testing.T, emb Embedder) *Milvus {
 	// 每次用独立集合：Milvus 的集合不会自己过期，
 	// 复用固定集合名会让「上一次跑剩的案例」混进这次的召回结果，
 	// 测试就变成依赖执行顺序的脆测试。
-	coll := "codebug_cases_itest_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	coll := "fixpoint_cases_itest_" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	m, err := NewMilvus(context.Background(), MilvusOptions{
 		Addr:       addr,
 		Collection: coll,
@@ -173,7 +173,7 @@ func TestMilvusDimMismatch(t *testing.T) {
 		t.Skip("未设置 MILVUS_ADDR，跳过 Milvus 集成测试")
 	}
 	ctx := context.Background()
-	coll := "codebug_cases_dimtest_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	coll := "fixpoint_cases_dimtest_" + strconv.FormatInt(time.Now().UnixNano(), 36)
 
 	// 先用 512 维建集合
 	if _, err := NewMilvus(ctx, MilvusOptions{Addr: addr, Collection: coll}, NewHashingEmbedder(512)); err != nil {

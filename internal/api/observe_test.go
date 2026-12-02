@@ -9,12 +9,12 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/coord"
-	"github.com/liu/codebug/internal/obs"
-	"github.com/liu/codebug/internal/queue"
-	"github.com/liu/codebug/internal/store"
+	"github.com/liu/fixpoint/internal/broker"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/coord"
+	"github.com/liu/fixpoint/internal/obs"
+	"github.com/liu/fixpoint/internal/queue"
+	"github.com/liu/fixpoint/internal/store"
 )
 
 func newObserveServer(t *testing.T) *Server {
@@ -84,12 +84,12 @@ func TestMetricsExposition(t *testing.T) {
 	body := w.Body.String()
 	wants := []string{
 		// 计数按路由模板聚合，而不是按真实路径
-		`codebug_http_requests_total{code="200",method="GET",route="/api/v1/tasks"} 2`,
-		`codebug_http_requests_total{code="200",method="GET",route="/api/v1/stats"} 1`,
-		`codebug_http_request_duration_seconds_count{method="GET",route="/api/v1/tasks"} 2`,
+		`fixpoint_http_requests_total{code="200",method="GET",route="/api/v1/tasks"} 2`,
+		`fixpoint_http_requests_total{code="200",method="GET",route="/api/v1/stats"} 1`,
+		`fixpoint_http_request_duration_seconds_count{method="GET",route="/api/v1/tasks"} 2`,
 		// 任务统计来自存储层
-		`codebug_tasks_total{status="succeeded"} 0`,
-		`codebug_tasks_inflight 0`,
+		`fixpoint_tasks_total{status="succeeded"} 0`,
+		`fixpoint_tasks_inflight 0`,
 		// 实例身份，多实例联调靠它对号
 		`instance="inst-a"`,
 		`bus="local"`,
@@ -120,7 +120,7 @@ func TestMetricsUnknownRouteBucketed(t *testing.T) {
 	router.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
 	body := w.Body.String()
 
-	if !strings.Contains(body, `codebug_http_requests_total{code="404",method="GET",route="unmatched"} 3`) {
+	if !strings.Contains(body, `fixpoint_http_requests_total{code="404",method="GET",route="unmatched"} 3`) {
 		t.Fatalf("未匹配路由应归到 unmatched 桶，实际:\n%s", body)
 	}
 	if strings.Contains(body, "/nope/1") {
@@ -218,7 +218,7 @@ func TestMetricsDurationMergedAcrossCodes(t *testing.T) {
 	router.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
 	body := w.Body.String()
 
-	line := `codebug_http_request_duration_seconds_count{method="GET",route="/api/v1/tasks"}`
+	line := `fixpoint_http_request_duration_seconds_count{method="GET",route="/api/v1/tasks"}`
 	if n := strings.Count(body, line); n != 1 {
 		t.Fatalf("同一路由的 summary 应只出现一次，实际 %d 次:\n%s", n, body)
 	}
@@ -226,7 +226,7 @@ func TestMetricsDurationMergedAcrossCodes(t *testing.T) {
 		t.Fatalf("两次请求（含 401）都应计入耗时，实际:\n%s", body)
 	}
 	// 计数仍然按状态码分开，这才是排障时要看的
-	if !strings.Contains(body, `codebug_http_requests_total{code="401",method="GET",route="/api/v1/tasks"} 1`) {
+	if !strings.Contains(body, `fixpoint_http_requests_total{code="401",method="GET",route="/api/v1/tasks"} 1`) {
 		t.Fatalf("401 应该单独计数:\n%s", body)
 	}
 }

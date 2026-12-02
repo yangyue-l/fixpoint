@@ -10,7 +10,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"github.com/liu/codebug/internal/agent"
+	"github.com/liu/fixpoint/internal/agent"
 )
 
 // Redis 用 Redis Pub/Sub 实现跨实例事件广播。
@@ -27,7 +27,7 @@ type Redis struct {
 
 // RedisOptions 是 Redis 实现的构造参数。
 type RedisOptions struct {
-	// Prefix 是 key/channel 的统一前缀，默认 "codebug"。
+	// Prefix 是 key/channel 的统一前缀，默认 "fixpoint"。
 	// 同一个 Redis 被多个项目共用时必须区分，否则事件会串台。
 	Prefix string
 }
@@ -36,7 +36,7 @@ type RedisOptions struct {
 func NewRedis(rdb *redis.Client, opt RedisOptions) *Redis {
 	prefix := opt.Prefix
 	if prefix == "" {
-		prefix = "codebug"
+		prefix = "fixpoint"
 	}
 	return &Redis{rdb: rdb, prefix: prefix}
 }

@@ -26,9 +26,9 @@ func TestEnvInt(t *testing.T) {
 	}
 	for _, c := range cases {
 		if c.raw != "" {
-			t.Setenv("CODEBUG_TEST_INT", c.raw)
+			t.Setenv("FIXPOINT_TEST_INT", c.raw)
 		}
-		if got := envInt("CODEBUG_TEST_INT", c.def); got != c.want {
+		if got := envInt("FIXPOINT_TEST_INT", c.def); got != c.want {
 			t.Errorf("envInt(%q, %d) = %d，期望 %d", c.raw, c.def, got, c.want)
 		}
 	}
@@ -36,16 +36,16 @@ func TestEnvInt(t *testing.T) {
 
 // TestEnvIntAllowZero 覆盖「0 是合法值」的项（RedisDB、等待秒数、保留天数）。
 func TestEnvIntAllowZero(t *testing.T) {
-	t.Setenv("CODEBUG_TEST_INT0", "0")
-	if got := envIntAllowZero("CODEBUG_TEST_INT0", 9); got != 0 {
+	t.Setenv("FIXPOINT_TEST_INT0", "0")
+	if got := envIntAllowZero("FIXPOINT_TEST_INT0", 9); got != 0 {
 		t.Fatalf("0 应该被接受，实际 %d", got)
 	}
-	t.Setenv("CODEBUG_TEST_INT0", "-3")
-	if got := envIntAllowZero("CODEBUG_TEST_INT0", 9); got != 9 {
+	t.Setenv("FIXPOINT_TEST_INT0", "-3")
+	if got := envIntAllowZero("FIXPOINT_TEST_INT0", 9); got != 9 {
 		t.Fatalf("负数应回落默认值，实际 %d", got)
 	}
-	t.Setenv("CODEBUG_TEST_INT0", "abc")
-	if got := envIntAllowZero("CODEBUG_TEST_INT0", 9); got != 9 {
+	t.Setenv("FIXPOINT_TEST_INT0", "abc")
+	if got := envIntAllowZero("FIXPOINT_TEST_INT0", 9); got != 9 {
 		t.Fatalf("非法输入应回落默认值，实际 %d", got)
 	}
 }
@@ -56,36 +56,36 @@ func TestEnvIntAllowZero(t *testing.T) {
 func TestEnvBool(t *testing.T) {
 	trues := []string{"1", "true", "TRUE", "yes", "on", "  On  "}
 	for _, raw := range trues {
-		t.Setenv("CODEBUG_TEST_BOOL", raw)
-		if !envBool("CODEBUG_TEST_BOOL", false) {
+		t.Setenv("FIXPOINT_TEST_BOOL", raw)
+		if !envBool("FIXPOINT_TEST_BOOL", false) {
 			t.Errorf("%q 应解析为 true", raw)
 		}
 	}
 	falses := []string{"0", "false", "no", "off"}
 	for _, raw := range falses {
-		t.Setenv("CODEBUG_TEST_BOOL", raw)
-		if envBool("CODEBUG_TEST_BOOL", true) {
+		t.Setenv("FIXPOINT_TEST_BOOL", raw)
+		if envBool("FIXPOINT_TEST_BOOL", true) {
 			t.Errorf("%q 应解析为 false", raw)
 		}
 	}
 	// 拼错的值不能改变默认行为
-	t.Setenv("CODEBUG_TEST_BOOL", "yess")
-	if !envBool("CODEBUG_TEST_BOOL", true) {
+	t.Setenv("FIXPOINT_TEST_BOOL", "yess")
+	if !envBool("FIXPOINT_TEST_BOOL", true) {
 		t.Error("非法输入应保持默认值 true")
 	}
-	if envBool("CODEBUG_TEST_BOOL", false) {
+	if envBool("FIXPOINT_TEST_BOOL", false) {
 		t.Error("非法输入应保持默认值 false")
 	}
 }
 
 // TestEnvFloat 覆盖相似度阈值这类小数配置。
 func TestEnvFloat(t *testing.T) {
-	t.Setenv("CODEBUG_TEST_FLOAT", "0.62")
-	if got := envFloat("CODEBUG_TEST_FLOAT", 0.25); got != 0.62 {
+	t.Setenv("FIXPOINT_TEST_FLOAT", "0.62")
+	if got := envFloat("FIXPOINT_TEST_FLOAT", 0.25); got != 0.62 {
 		t.Fatalf("小数解析不对: %v", got)
 	}
-	t.Setenv("CODEBUG_TEST_FLOAT", "abc")
-	if got := envFloat("CODEBUG_TEST_FLOAT", 0.25); got != 0.25 {
+	t.Setenv("FIXPOINT_TEST_FLOAT", "abc")
+	if got := envFloat("FIXPOINT_TEST_FLOAT", 0.25); got != 0.25 {
 		t.Fatalf("非法输入应回落默认值: %v", got)
 	}
 }
@@ -124,8 +124,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Embedder != "hashing" {
 		t.Errorf("默认 embedder 应为 hashing（本地模型要显式开启），实际 %q", cfg.Embedder)
 	}
-	if cfg.RedisPrefix != "codebug" {
-		t.Errorf("Redis 前缀默认应为 codebug，实际 %q", cfg.RedisPrefix)
+	if cfg.RedisPrefix != "fixpoint" {
+		t.Errorf("Redis 前缀默认应为 fixpoint，实际 %q", cfg.RedisPrefix)
 	}
 }
 
@@ -157,21 +157,21 @@ func TestValidate(t *testing.T) {
 func TestLoadDotEnv(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".env")
-	content := "# 注释行\n\nCODEBUG_TEST_DOTENV_KEPT=from-file\nCODEBUG_TEST_DOTENV_NEW=\"quoted\"\nCODEBUG_TEST_DOTENV_BAD\n"
+	content := "# 注释行\n\nFIXPOINT_TEST_DOTENV_KEPT=from-file\nFIXPOINT_TEST_DOTENV_NEW=\"quoted\"\nFIXPOINT_TEST_DOTENV_BAD\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("写临时 .env 失败: %v", err)
 	}
 
-	t.Setenv("CODEBUG_TEST_DOTENV_KEPT", "from-env")
+	t.Setenv("FIXPOINT_TEST_DOTENV_KEPT", "from-env")
 	got := LoadDotEnv(path)
 	if got != path {
 		t.Fatalf("应返回实际读取的路径，实际 %q", got)
 	}
 
-	if v := os.Getenv("CODEBUG_TEST_DOTENV_KEPT"); v != "from-env" {
+	if v := os.Getenv("FIXPOINT_TEST_DOTENV_KEPT"); v != "from-env" {
 		t.Fatalf(".env 不该覆盖已存在的环境变量，实际 %q", v)
 	}
-	if v := os.Getenv("CODEBUG_TEST_DOTENV_NEW"); v != "quoted" {
+	if v := os.Getenv("FIXPOINT_TEST_DOTENV_NEW"); v != "quoted" {
 		t.Fatalf("引号应被去掉，实际 %q", v)
 	}
 	// 文件不存在时静默跳过，不报错

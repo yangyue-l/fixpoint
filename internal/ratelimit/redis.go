@@ -59,7 +59,7 @@ type Redis struct {
 // NewRedis 创建 Redis 限流器。prefix 需与事件总线一致，便于按项目隔离。
 func NewRedis(rdb *redis.Client, prefix string) *Redis {
 	if prefix == "" {
-		prefix = "codebug"
+		prefix = "fixpoint"
 	}
 	return &Redis{rdb: rdb, prefix: prefix}
 }

@@ -40,7 +40,7 @@ func integrationPair(t *testing.T) (*redis.Client, *redis.Client) {
 // A 发取消，B 上正在跑的任务应当立刻看到。
 func TestIntegrationCrossInstanceCancel(t *testing.T) {
 	ra, rb := integrationPair(t)
-	prefix := "codebug-test-" + time.Now().Format("150405.000000")
+	prefix := "fixpoint-test-" + time.Now().Format("150405.000000")
 
 	api := NewRedisSignal(ra, SignalRedisOptions{Prefix: prefix})    // 收请求的那个实例
 	worker := NewRedisSignal(rb, SignalRedisOptions{Prefix: prefix}) // 跑任务的那个实例
@@ -73,7 +73,7 @@ func TestIntegrationCrossInstanceCancel(t *testing.T) {
 // 取消发出时任务还没被取走，信号靠 Redis key 留存，Watch 时立刻可见。
 func TestIntegrationCancelBeforeWatch(t *testing.T) {
 	ra, rb := integrationPair(t)
-	prefix := "codebug-test-" + time.Now().Format("150405.000000")
+	prefix := "fixpoint-test-" + time.Now().Format("150405.000000")
 
 	api := NewRedisSignal(ra, SignalRedisOptions{Prefix: prefix})
 	worker := NewRedisSignal(rb, SignalRedisOptions{Prefix: prefix})

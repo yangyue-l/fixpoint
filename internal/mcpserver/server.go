@@ -14,14 +14,14 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/liu/codebug/internal/agent"
-	"github.com/liu/codebug/internal/runner"
-	"github.com/liu/codebug/internal/textutil"
-	"github.com/liu/codebug/internal/verify"
+	"github.com/liu/fixpoint/internal/agent"
+	"github.com/liu/fixpoint/internal/runner"
+	"github.com/liu/fixpoint/internal/textutil"
+	"github.com/liu/fixpoint/internal/verify"
 )
 
 const (
-	serverName    = "codebug"
+	serverName    = "fixpoint"
 	serverVersion = "v0.1.0"
 	maxDiffOutput = 20000
 )

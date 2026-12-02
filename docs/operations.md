@@ -55,23 +55,23 @@ API 实例（`:8787/metrics`）与 worker（`WORKER_METRICS_ADDR`，如 `:19091`
 
 | 指标 | 类型 | 含义 |
 |---|---|---|
-| `codebug_http_requests_total{method,route,code}` | counter | 请求数，`route` 是路由模板不是真实路径 |
-| `codebug_http_request_duration_seconds_sum/_count{method,route}` | summary | 请求耗时，自己算平均 |
-| `codebug_worker_tasks_total{status}` | counter | 本 worker 处理完的任务数 |
-| `codebug_worker_tasks_active` | gauge | 本 worker 正在处理的任务数 |
-| `codebug_tasks_total{status}` | counter | 全库已结束任务数（抓取时查库） |
-| `codebug_tasks_inflight` | gauge | 全库在跑任务数（pending + running） |
-| `codebug_instance_info{instance,model,worker,bus,lock,queue,cancel,cases}` | gauge | 恒为 1，用来区分实例与「实际生效的实现」 |
+| `fixpoint_http_requests_total{method,route,code}` | counter | 请求数，`route` 是路由模板不是真实路径 |
+| `fixpoint_http_request_duration_seconds_sum/_count{method,route}` | summary | 请求耗时，自己算平均 |
+| `fixpoint_worker_tasks_total{status}` | counter | 本 worker 处理完的任务数 |
+| `fixpoint_worker_tasks_active` | gauge | 本 worker 正在处理的任务数 |
+| `fixpoint_tasks_total{status}` | counter | 全库已结束任务数（抓取时查库） |
+| `fixpoint_tasks_inflight` | gauge | 全库在跑任务数（pending + running） |
+| `fixpoint_instance_info{instance,model,worker,bus,lock,queue,cancel,cases}` | gauge | 恒为 1，用来区分实例与「实际生效的实现」 |
 
 ### 建议告警
 
 | 条件 | 为什么 |
 |---|---|
-| `rate(codebug_http_requests_total{code="401"}[5m]) > 1` | 有人在试密钥，或客户端配错了 |
-| `rate(codebug_http_requests_total{code="429"}[5m]) > 5` | 配额不够，或某个调用方在刷 |
-| `codebug_tasks_inflight` 持续 > 0 且 `worker_tasks_active` = 0 | 任务在排队但没有 worker 在跑：worker 挂了或队列积压 |
-| `codebug_worker_tasks_total{status="failed"}` 快速增长 | 模型或仓库环境出问题了 |
-| `codebug_instance_info{bus="local"}` | 某实例没连上 Redis，多实例下会出诡异问题 |
+| `rate(fixpoint_http_requests_total{code="401"}[5m]) > 1` | 有人在试密钥，或客户端配错了 |
+| `rate(fixpoint_http_requests_total{code="429"}[5m]) > 5` | 配额不够，或某个调用方在刷 |
+| `fixpoint_tasks_inflight` 持续 > 0 且 `worker_tasks_active` = 0 | 任务在排队但没有 worker 在跑：worker 挂了或队列积压 |
+| `fixpoint_worker_tasks_total{status="failed"}` 快速增长 | 模型或仓库环境出问题了 |
+| `fixpoint_instance_info{bus="local"}` | 某实例没连上 Redis，多实例下会出诡异问题 |
 | 抓取 `/metrics` 超时 | 数据库慢了（指标里有两条 COUNT 查询） |
 
 ### 日志
@@ -92,13 +92,13 @@ API 实例（`:8787/metrics`）与 worker（`WORKER_METRICS_ADDR`，如 `:19091`
 
 ```logql
 # 一次请求触发的全部日志（跨 API 与 worker）
-{app="codebug"} | json | trace_id="4bf92f3577b34da6a3ce929d0e0e4736"
+{app="fixpoint"} | json | trace_id="4bf92f3577b34da6a3ce929d0e0e4736"
 
 # 某个任务的全过程
-{app="codebug"} | json | task_id="0ca837c1-..."
+{app="fixpoint"} | json | task_id="0ca837c1-..."
 
 # 慢请求
-{app="codebug"} | json | msg="http" | duration_ms > 1000
+{app="fixpoint"} | json | msg="http" | duration_ms > 1000
 ```
 
 ---
@@ -109,7 +109,7 @@ API 实例（`:8787/metrics`）与 worker（`WORKER_METRICS_ADDR`，如 `:19091`
 
 1. `GET /healthz` 看 `queue` 是不是 `rabbitmq`（`local` 说明没配 `RABBITMQ_URL`，任务只在进程内存里）
 2. 有没有 worker 在消费：worker 日志应有「开始消费任务队列」
-3. RabbitMQ 管理台（`:15672`）看 `codebug.tasks` 的 Ready 数。有 Ready 但没消费者 → worker 挂了
+3. RabbitMQ 管理台（`:15672`）看 `fixpoint.tasks` 的 Ready 数。有 Ready 但没消费者 → worker 挂了
 4. 队列堆积但 worker 活着 → `prefetch`（`MAX_WORKERS`）太小，或所有 worker 都在等仓库锁
 5. 提交接口返回 503、任务被置 `failed`（`error` 写着「任务投递失败」）→ 投递这一步就不通了。
    投递会等 broker 确认，所以拿到 503 意味着这条消息**确实没落盘**，不是「发出去了但没人接」。
@@ -185,9 +185,9 @@ API 实例（`:8787/metrics`）与 worker（`WORKER_METRICS_ADDR`，如 `:19091`
 - `git worktree list` 里有不存在的目录 → 进程被 kill 留下的，或者失败任务保留的现场。
   worker 每小时自动 `Sweep` 一次（只清年龄 > 1 小时的），实例启动时也会扫一次；
   也可以手工 `git worktree prune`
-- `%TEMP%\codebug-wt-*` 越来越多 → 这些是失败任务的现场（保留给续跑）。正常会在
+- `%TEMP%\fixpoint-wt-*` 越来越多 → 这些是失败任务的现场（保留给续跑）。正常会在
   1 小时后被自动清掉；如果一直不清，先确认 worker 在跑（纯 API 实例不做定期清理）
-- 主工作区被改动过 → 不该发生。所有改动都在 `%TEMP%\codebug-wt-*` 里
+- 主工作区被改动过 → 不该发生。所有改动都在 `%TEMP%\fixpoint-wt-*` 里
 
 ---
 
@@ -265,11 +265,11 @@ Docker 只在**首次建库**时执行 `migrations/`，之后的迁移要按编�
 
 ```powershell
 Get-Content migrations/005_task_base_commit.sql -Raw |
-  docker exec -i codebug-mysql mysql -uroot -p<pwd> codebug
+  docker exec -i fixpoint-mysql mysql -uroot -p<pwd> codebug
 Get-Content migrations/006_task_retry.sql -Raw |
-  docker exec -i codebug-mysql mysql -uroot -p<pwd> codebug
+  docker exec -i fixpoint-mysql mysql -uroot -p<pwd> codebug
 Get-Content migrations/007_task_resumed.sql -Raw |
-  docker exec -i codebug-mysql mysql -uroot -p<pwd> codebug
+  docker exec -i fixpoint-mysql mysql -uroot -p<pwd> codebug
 ```
 
 `005` 到 `007` 对已有库都是**必须执行**的：这些列都在 gorm 的写入字段里，
@@ -282,7 +282,7 @@ Get-Content migrations/007_task_resumed.sql -Raw |
 取消标记、Pub/Sub），Milvus 里是可以重新积累的案例库。
 
 ```powershell
-docker exec codebug-mysql mysqldump -uroot -p<pwd> codebug > backup.sql
+docker exec fixpoint-mysql mysqldump -uroot -p<pwd> codebug > backup.sql
 ```
 
 ---

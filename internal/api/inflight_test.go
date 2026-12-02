@@ -9,8 +9,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/store"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/store"
 )
 
 // TestInflightCapPerCaller 覆盖「按调用方的并发任务上限」。

@@ -13,9 +13,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/liu/codebug/internal/app"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/mcpserver"
+	"github.com/liu/fixpoint/internal/app"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/mcpserver"
 )
 
 func main() {
@@ -25,10 +25,10 @@ func main() {
 	config.LoadDotEnv(".env") // 本地凭据只放 .env，不入库；日志走 stderr，不污染协议
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("[codebug] 加载配置失败: %v", err)
+		log.Fatalf("[fixpoint] 加载配置失败: %v", err)
 	}
 	if err := cfg.Validate(); err != nil {
-		log.Fatal("[codebug] 未设置 OPENAI_API_KEY，无法调用模型")
+		log.Fatal("[fixpoint] 未设置 OPENAI_API_KEY，无法调用模型")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -39,7 +39,7 @@ func main() {
 	k := app.BuildKernel(ctx, cfg)
 
 	server := mcpserver.New(k.Fixer)
-	log.Printf("[codebug] MCP server 就绪 | model=%s | base=%s", cfg.Model, cfg.BaseURL)
+	log.Printf("[fixpoint] MCP server 就绪 | model=%s | base=%s", cfg.Model, cfg.BaseURL)
 
 	runErr := server.Run(ctx, &mcp.StdioTransport{})
 
@@ -47,6 +47,6 @@ func main() {
 	// 而 Close 要把案例库的异步写队列排空。
 	k.Close()
 	if runErr != nil {
-		log.Fatalf("[codebug] 服务退出: %v", runErr)
+		log.Fatalf("[fixpoint] 服务退出: %v", runErr)
 	}
 }

@@ -13,11 +13,11 @@ import (
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/textutil"
-	"github.com/liu/codebug/internal/tools"
-	"github.com/liu/codebug/internal/verify"
-	"github.com/liu/codebug/internal/workspace"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/textutil"
+	"github.com/liu/fixpoint/internal/tools"
+	"github.com/liu/fixpoint/internal/verify"
+	"github.com/liu/fixpoint/internal/workspace"
 )
 
 // Options 是单次修复任务的覆盖参数。

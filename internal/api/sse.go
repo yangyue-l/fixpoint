@@ -9,8 +9,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/liu/codebug/internal/agent"
-	"github.com/liu/codebug/internal/store"
+	"github.com/liu/fixpoint/internal/agent"
+	"github.com/liu/fixpoint/internal/store"
 )
 
 // streamEvents 用 SSE 把 agent 的执行过程实时推给客户端。

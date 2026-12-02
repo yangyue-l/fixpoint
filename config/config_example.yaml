@@ -29,14 +29,14 @@ price_output_per_m: 0
 # Redis（地址被别的实例占用时，可换成 [::1]:6379 走 IPv6 连容器）
 redis_addr: "127.0.0.1:6379"
 redis_db: 0
-redis_prefix: "codebug"
+redis_prefix: "fixpoint"
 redis_password: ""
 
 # 存储与队列（不填则退化为内存存储 / 进程内队列）
 mysql_dsn: "root:CHANGE_ME@tcp(127.0.0.1:3306)/codebug?charset=utf8mb4&parseTime=true&loc=Local"
 rabbitmq_url: "amqp://codebug:CHANGE_ME@127.0.0.1:5672/"
 max_workers: 2
-queue_name: "codebug.tasks"
+queue_name: "fixpoint.tasks"
 
 # 仓库锁与 SSE
 repo_lock_ttl_sec: 90
@@ -50,7 +50,7 @@ max_inflight_per_caller: 5
 
 # 案例召回（milvus_addr 留空则关闭）
 milvus_addr: ""
-case_collection: "codebug_cases"
+case_collection: "fixpoint_cases"
 case_top_k: 3
 case_min_score: 0
 embedding_dim: 512

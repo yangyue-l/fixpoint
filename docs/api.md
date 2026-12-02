@@ -370,7 +370,7 @@ GET /api/v1/stats
 | 状态码 | 场景 | 关键头 / 字段 |
 |---|---|---|
 | `400` | 请求体缺字段、JSON 非法；应用补丁时读不出仓库 HEAD | `error` |
-| `401` | 没带密钥 / 密钥不对 | `WWW-Authenticate: Bearer realm="codebug"` |
+| `401` | 没带密钥 / 密钥不对 | `WWW-Authenticate: Bearer realm="fixpoint"` |
 | `404` | 任务或案例不存在；任务没有产出补丁 | `error` |
 | `409` | 取消已结束的任务、案例库未启用 | `error` + 当前状态 |
 | `409` | 补丁未就绪（任务还在跑）或该任务没有补丁 | `status` |

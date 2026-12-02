@@ -1,4 +1,4 @@
-# codebug
+# fixpoint
 
 > 自动改 bug 的 Go Agent：给它一个仓库和一段报错，它在隔离工作区里定位、改写、验证，**用 `go build → vet → test` 的真结果判定成败**，模型说了不算。
 
@@ -340,10 +340,10 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 | `mysql_dsn` | 空 | 为空则用内存存储；必须带 `parseTime=true`，否则 DATETIME 扫不进 `time.Time` |
 | `rabbitmq_url` | 空 | 为空则任务队列退化为进程内（重启丢在跑的任务） |
 | `redis_addr` | 空 | 为空则总线、锁、限流全部退化为进程内 |
-| `redis_db` / `redis_prefix` | `0` / `codebug` | 共用同一 Redis 时靠 prefix 隔离 |
+| `redis_db` / `redis_prefix` | `0` / `fixpoint` | 共用同一 Redis 时靠 prefix 隔离 |
 | `redis_password` | 空 | Redis 密码 |
 | `max_workers` | `2` | 同时跑几个 agent（每个都要编译，别调大） |
-| `queue_name` | `codebug.tasks` | 主队列名；死信队列自动为 `<队列名>.dlq` |
+| `queue_name` | `fixpoint.tasks` | 主队列名；死信队列自动为 `<队列名>.dlq` |
 | `repo_lock_ttl_sec` | `90` | 仓库锁过期时间，看门狗按 TTL/3 续约 |
 | `repo_lock_wait_sec` | `180` | 抢不到锁时最多排队等多久 |
 | `sse_poll_sec` | `10` | SSE 定时回查状态间隔（Pub/Sub 无历史，需要兜底） |
@@ -351,7 +351,7 @@ SSE 靠 Redis Pub/Sub 跨进程送达，所以用户连任意 API 实例都能�
 | `task_rate_limit_rpm` | `10` | 提交任务的每分钟上限，单独一个桶 |
 | `max_inflight_per_caller` | `5` | 每个调用方同时在跑的任务上限（`0` 不限） |
 | `milvus_addr` | 空 | 为空则关闭历史案例召回（不写也不读） |
-| `case_collection` | `codebug_cases` | Milvus 集合名 |
+| `case_collection` | `fixpoint_cases` | Milvus 集合名 |
 | `case_top_k` | `3` | 每次召回几条案例 |
 | `case_min_score` | `0` | 相似度阈值；`0` 表示用 embedder 的推荐值（bge-m3 为 0.62，哈希为 0.25） |
 | `case_retention_days` | `90` | 案例保留天数，`0` 表示永不清理 |
@@ -416,7 +416,7 @@ SSE 事件类型：`history`（回放落库步骤）、`hint`（召回的历史�
 
 | 状态码 | 场景 | 关键头 / 字段 |
 |---|---|---|
-| `401` | 没带密钥 / 密钥不对 | `WWW-Authenticate: Bearer realm="codebug"` |
+| `401` | 没带密钥 / 密钥不对 | `WWW-Authenticate: Bearer realm="fixpoint"` |
 | `429` | 超出该调用方的令牌桶配额 | `Retry-After: <秒>`，响应体含 `retry_after_ms` |
 | `429` | 该调用方在跑的任务已达并发上限 | 响应体含 `inflight` / `max`，与限流用 `error` 文案区分 |
 | `503` | 任务投递失败（broker 不可用） | 任务已落成 `failed`，不会挂在 pending |
@@ -443,12 +443,12 @@ CLI（`cr`）与 MCP 入口不装配这套：它们的日志是给人当场看�
 `GET /metrics` 是手写的 Prometheus 文本格式（不引 client_golang）：
 
 ```
-codebug_http_requests_total{code="200",method="GET",route="/api/v1/tasks"} 12
-codebug_http_requests_total{code="401",method="GET",route="/api/v1/tasks"} 3
-codebug_http_request_duration_seconds_count{method="GET",route="/api/v1/tasks"} 15
-codebug_worker_tasks_total{status="succeeded"} 4
-codebug_tasks_inflight 1
-codebug_instance_info{bus="redis",cancel="redis",cases="milvus+async",instance="wrk1",lock="redis",model="...",queue="rabbitmq",worker="true"} 1
+fixpoint_http_requests_total{code="200",method="GET",route="/api/v1/tasks"} 12
+fixpoint_http_requests_total{code="401",method="GET",route="/api/v1/tasks"} 3
+fixpoint_http_request_duration_seconds_count{method="GET",route="/api/v1/tasks"} 15
+fixpoint_worker_tasks_total{status="succeeded"} 4
+fixpoint_tasks_inflight 1
+fixpoint_instance_info{bus="redis",cancel="redis",cases="milvus+async",instance="wrk1",lock="redis",model="...",queue="rabbitmq",worker="true"} 1
 ```
 
 **worker 也有自己的只读指标端口**（`WORKER_METRICS_ADDR`，默认不监听）：worker 不接业务 HTTP，但它恰恰是按 CPU 扩的那一层，「处理了多少、现在几个在跑」不该只能靠数日志。同一个进程里 API 与 worker 共用一张指标注册表，一次抓取就能看到两边。
@@ -618,7 +618,7 @@ MCP、CLI、队列原本各调各的引擎：HTTP 那条有仓库锁和案例召
 这个项目没有 collector、也没有 trace 后端，把 SDK 引进来只会得到「spans 生成了一堆、没人收」的结果，还多十几个依赖。真正有价值的部分是**跨进程把同一次请求串起来**，而那部分就是 W3C `traceparent` 的解析与注入——几十行，格式是公开标准，将来要接 Jaeger/Tempo 时把这两个包换成 OTel SDK 即可，埋点位置不用动。span 走结构化日志输出，Loki/ELK 按 `trace_id` 一过滤就是完整时间线。
 
 **35. 指标注册表共用，但每个进程各暴露一份。**
-API 与 worker 用同一套指标代码，却各自暴露 `/metrics`——因为「这个数字是哪个实例的」本身就是要看的信息。同一个进程既接 HTTP 又消费队列时（默认配置）共用一张注册表，一次抓取能看到两边；拆开部署时两个端口各看各的，`codebug_instance_info` 里的 `worker` 标签能一眼区分。worker 的端口默认不开：同一台机器起多个 worker 会抢端口，要不要暴露由部署方式决定。
+API 与 worker 用同一套指标代码，却各自暴露 `/metrics`——因为「这个数字是哪个实例的」本身就是要看的信息。同一个进程既接 HTTP 又消费队列时（默认配置）共用一张注册表，一次抓取能看到两边；拆开部署时两个端口各看各的，`fixpoint_instance_info` 里的 `worker` 标签能一眼区分。worker 的端口默认不开：同一台机器起多个 worker 会抢端口，要不要暴露由部署方式决定。
 
 **36. 补丁必须带基线，落地要过四道闸门。**
 diff 只是一段文本，脱离基线没有意义：既判断不了「现在还能不能打上」，也说不清改动发生在哪个版本。所以任务在建 worktree 的那一刻就记下 HEAD，应用前先比对当前提交——不一致直接拒绝，而不是赌它「大概率能对上」。落地本身分三步：`--numstat` 解析、`--check` 试运行、最后真写，前三步任一失败仓库一个字节都不变。`--ignore-whitespace` 是有意的宽容：CRLF 与 LF 的差异来自工作区配置，不是补丁的错误，为此拒绝应用等于把环境问题甩给用户。另外补丁只打回任务自己的仓库，不接受调用方另指路径——少一个能打错的地方。
@@ -687,13 +687,13 @@ Fixture：`D:/tmp-codebug-fixture`，折扣边界 `>` 应为 `>=`，补丁 2 行
 | **worker 指标** | API 实例（`WORKER=false`）+ 独立 worker（`WORKER_METRICS_ADDR=:19091`）：worker 侧 `worker_tasks_total{succeeded}=1`、`worker_tasks_active=0`，API 侧只有 HTTP 计数，两边任务统计与实例身份格式一致 |
 | **跨进程追踪** | 客户端带固定 `traceparent` → API 的 `http` 行与 worker 的 `task.done` / `span.end` 行 `trace_id` 完全一致（`4bf92f35…`），worker 的 `parent_span_id` 指回 API 那一段 |
 
-| **密钥不外泄** | Redis 桶名只有调用方名字（`codebug:rl:task:demo`），全仓库与日志中无明文 |
+| **密钥不外泄** | Redis 桶名只有调用方名字（`fixpoint:rl:task:demo`），全仓库与日志中无明文 |
 | **密钥轮换** | 同名两把密钥都通过鉴权、`Callers()=1 / Len()=2`；各请求一次后第 3 次 429（共用同一份额度） |
 | `GET /api/v1/stats` | `{"total":3,"succeeded":3,"success_rate":1,"avg_steps":6,"avg_elapsed_ms":21546,"avg_tokens":13200,"total_cost_micros":39600,"total_cost_yuan":0.0396}` |
 | **评估集**（`cmd/eval`，5 个带测试的已知 bug） | 5/5 通过；平均 6 轮 / 49.6s / 13.2k tokens；每个用例都真跑满 2 条断言才被判通过；补丁均 1 文件 2~5 行 |
 | **验收守卫** | 零测试仓库 `tests_run=0`，`REQUIRE_TESTS=true` 时判 `notests`；补丁超 10 文件 / 400 行判 `scope`；两者都不再混进成功 |
 | **补丁落地** | 真实修复产出的补丁在 CRLF 工作区 `git apply --check --ignore-whitespace` 通过，应用后 `go test` 由 FAIL 转 `ok`；基线不一致时 409 且仓库零改动 |
-| **失败续跑** | `TOKEN_BUDGET=1` → 判 `budget` 并保留工作区 `codebug-wt-<id>`；第二次 `resumed=true`、基线提交不变 |
+| **失败续跑** | `TOKEN_BUDGET=1` → 判 `budget` 并保留工作区 `fixpoint-wt-<id>`；第二次 `resumed=true`、基线提交不变 |
 | **build 产物的位置** | build 阶段用 `-o <临时目录> ./...` 把二进制挪出被测仓库；纯库模块会报 `no main packages to build`，那不是编译失败（类型检查已经做完），按通过处理 |
 | **成本计量** | 任务记录 `prompt_tokens / completion_tokens / total_tokens / cost_micros`；成本存整数微元（1 元 = 1e6），能直接 `SUM` / `AVG`。未配单价时为 0，表示「只记量、不计价」 |
 

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/liu/codebug/internal/textutil"
+	"github.com/liu/fixpoint/internal/textutil"
 )
 
 // Milvus 用 Milvus 存案例向量，按内积（向量已归一化，等价余弦）召回。
@@ -52,7 +52,7 @@ func NewMilvus(ctx context.Context, opt MilvusOptions, emb Embedder) (*Milvus, e
 		return nil, errors.New("Milvus 地址为空")
 	}
 	if opt.Collection == "" {
-		opt.Collection = "codebug_cases"
+		opt.Collection = "fixpoint_cases"
 	}
 	if opt.Timeout <= 0 {
 		opt.Timeout = 10 * time.Second

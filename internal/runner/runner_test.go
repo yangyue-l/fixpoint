@@ -6,13 +6,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/liu/codebug/internal/agent"
-	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/coord"
-	"github.com/liu/codebug/internal/obs"
-	"github.com/liu/codebug/internal/queue"
-	"github.com/liu/codebug/internal/store"
+	"github.com/liu/fixpoint/internal/agent"
+	"github.com/liu/fixpoint/internal/broker"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/coord"
+	"github.com/liu/fixpoint/internal/obs"
+	"github.com/liu/fixpoint/internal/queue"
+	"github.com/liu/fixpoint/internal/store"
 )
 
 func newTestRunner(t *testing.T) (*Runner, *store.Memory) {
@@ -92,16 +92,16 @@ func TestHandleCountsMetrics(t *testing.T) {
 	}
 
 	okOut := run(&fakeEngine{report: &agent.Report{OK: true}})
-	if !strings.Contains(okOut, `codebug_worker_tasks_total{status="succeeded"} 1`) {
+	if !strings.Contains(okOut, `fixpoint_worker_tasks_total{status="succeeded"} 1`) {
 		t.Fatalf("成功的任务应该计入指标:\n%s", okOut)
 	}
-	if !strings.Contains(okOut, "codebug_worker_tasks_active 0") {
+	if !strings.Contains(okOut, "fixpoint_worker_tasks_active 0") {
 		t.Fatalf("任务结束后在跑数应回到 0:\n%s", okOut)
 	}
 
 	// 引擎报错 → 任务落成 failed，指标也要如实反映
 	failOut := run(&fakeEngine{err: errors.New("模型超时")})
-	if !strings.Contains(failOut, `codebug_worker_tasks_total{status="failed"} 1`) {
+	if !strings.Contains(failOut, `fixpoint_worker_tasks_total{status="failed"} 1`) {
 		t.Fatalf("失败的任务应该计入指标:\n%s", failOut)
 	}
 }

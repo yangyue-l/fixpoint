@@ -19,16 +19,16 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
-	"github.com/liu/codebug/internal/auth"
-	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/cases"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/coord"
-	"github.com/liu/codebug/internal/obs"
-	"github.com/liu/codebug/internal/queue"
-	"github.com/liu/codebug/internal/ratelimit"
-	"github.com/liu/codebug/internal/store"
-	"github.com/liu/codebug/internal/workspace"
+	"github.com/liu/fixpoint/internal/auth"
+	"github.com/liu/fixpoint/internal/broker"
+	"github.com/liu/fixpoint/internal/cases"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/coord"
+	"github.com/liu/fixpoint/internal/obs"
+	"github.com/liu/fixpoint/internal/queue"
+	"github.com/liu/fixpoint/internal/ratelimit"
+	"github.com/liu/fixpoint/internal/store"
+	"github.com/liu/fixpoint/internal/workspace"
 )
 
 // newID 生成任务 ID。

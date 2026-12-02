@@ -8,11 +8,11 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/coord"
-	"github.com/liu/codebug/internal/queue"
-	"github.com/liu/codebug/internal/store"
+	"github.com/liu/fixpoint/internal/broker"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/coord"
+	"github.com/liu/fixpoint/internal/queue"
+	"github.com/liu/fixpoint/internal/store"
 )
 
 // recordingSignal 记录谁被取消了，用来断言「改库」和「发信号」两件事都做了。

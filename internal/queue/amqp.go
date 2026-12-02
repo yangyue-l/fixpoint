@@ -42,7 +42,7 @@ type AMQP struct {
 // AMQPOptions 是 RabbitMQ 实现的构造参数。
 type AMQPOptions struct {
 	URL      string
-	Queue    string // 主队列名，默认 codebug.tasks
+	Queue    string // 主队列名，默认 fixpoint.tasks
 	Prefetch int    // 每个消费者最多压着几条未 ack，默认 2
 }
 
@@ -64,7 +64,7 @@ func NewAMQP(opt AMQPOptions) (*AMQP, error) {
 		return nil, errors.New("RabbitMQ 地址为空")
 	}
 	if opt.Queue == "" {
-		opt.Queue = "codebug.tasks"
+		opt.Queue = "fixpoint.tasks"
 	}
 	if opt.Prefetch <= 0 {
 		opt.Prefetch = 2

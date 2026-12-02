@@ -8,7 +8,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/liu/codebug/internal/agent"
+	"github.com/liu/fixpoint/internal/agent"
 )
 
 // newTestRedis 起一个内存 Redis，返回两个独立客户端——

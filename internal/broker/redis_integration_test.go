@@ -8,7 +8,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"github.com/liu/codebug/internal/agent"
+	"github.com/liu/fixpoint/internal/agent"
 )
 
 // 打真实 Redis 的集成测试。未设置 REDIS_ADDR 时自动跳过，

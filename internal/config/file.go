@@ -111,10 +111,10 @@ func defaultFileConfig() fileConfig {
 
 		RedisAddr:   "",
 		RedisDB:     0,
-		RedisPrefix: "codebug",
+		RedisPrefix: "fixpoint",
 
 		MaxWorkers: 2,
-		QueueName:  "codebug.tasks",
+		QueueName:  "fixpoint.tasks",
 
 		RepoLockTTLSec:  90,
 		RepoLockWaitSec: 180,
@@ -125,7 +125,7 @@ func defaultFileConfig() fileConfig {
 		MaxInflightPerCaller: 5,
 
 		MilvusAddr:        "",
-		CaseCollection:    "codebug_cases",
+		CaseCollection:    "fixpoint_cases",
 		CaseTopK:          3,
 		CaseMinScore:      0,
 		EmbeddingDim:      512,

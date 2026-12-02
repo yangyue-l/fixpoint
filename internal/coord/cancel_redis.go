@@ -23,7 +23,7 @@ type RedisSignal struct {
 
 // RedisOptions 是 Redis 实现的构造参数。
 type SignalRedisOptions struct {
-	// Prefix 是 key/channel 的统一前缀，默认 "codebug"。
+	// Prefix 是 key/channel 的统一前缀，默认 "fixpoint"。
 	Prefix string
 }
 
@@ -31,7 +31,7 @@ type SignalRedisOptions struct {
 func NewRedisSignal(rdb *redis.Client, opt SignalRedisOptions) *RedisSignal {
 	prefix := opt.Prefix
 	if prefix == "" {
-		prefix = "codebug"
+		prefix = "fixpoint"
 	}
 	return &RedisSignal{rdb: rdb, prefix: prefix}
 }

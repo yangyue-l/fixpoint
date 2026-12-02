@@ -9,11 +9,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/liu/codebug/internal/agent"
-	"github.com/liu/codebug/internal/broker"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/coord"
-	"github.com/liu/codebug/internal/store"
+	"github.com/liu/fixpoint/internal/agent"
+	"github.com/liu/fixpoint/internal/broker"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/coord"
+	"github.com/liu/fixpoint/internal/store"
 )
 
 func newTestServer(t *testing.T) (*Server, *store.Memory, *broker.Local) {

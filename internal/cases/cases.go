@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/liu/codebug/internal/textutil"
+	"github.com/liu/fixpoint/internal/textutil"
 )
 
 // 单字段截断上限。案例是「提示」，不是「备份」——

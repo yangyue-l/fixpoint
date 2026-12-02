@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/store"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/store"
 )
 
 // flakyUpdateStore 让前 fails 次 UpdateTask 失败，用于验证终态落库的重试。

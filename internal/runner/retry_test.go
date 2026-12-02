@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liu/codebug/internal/agent"
-	"github.com/liu/codebug/internal/config"
-	"github.com/liu/codebug/internal/coord"
+	"github.com/liu/fixpoint/internal/agent"
+	"github.com/liu/fixpoint/internal/config"
+	"github.com/liu/fixpoint/internal/coord"
 )
 
 // TestFixerAbandonsWhenNoLongerNeeded 确认「排队等锁期间任务已有结论」时不再跑引擎。
