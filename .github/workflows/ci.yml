@@ -50,7 +50,18 @@ jobs:
         #
         # 没开 -race：Windows 上 race detector 需要 cgo + gcc，
         # 换来的是「装不上就整条流水线红」，不划算。本地可以手动跑。
-        run: go test ./... -count=1 -timeout 10m
+        #
+        # 失败时把关键字命中的行打成 annotation：日志在网页上要一条条展开找，
+        # 而 annotation 会直接显示在 PR 页面，也方便从 API 读出来定位。
+        shell: pwsh
+        run: |
+          go test ./... -count=1 -timeout 10m 2>&1 | Tee-Object -FilePath test.log
+          if ($LASTEXITCODE -ne 0) {
+            Select-String -Path test.log -Pattern '--- FAIL:|^FAIL\s|_test\.go:\d+:|panic:' |
+              Select-Object -First 9 |
+              ForEach-Object { Write-Host "::error::$($_.Line.Trim())" }
+            exit 1
+          }
 
   lint:
     name: golangci-lint（先跑不拦）
