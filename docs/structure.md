@@ -26,7 +26,7 @@ code_review/
 │   ├── config_example.yaml      配置模板：端口、超时、连接串
 │   └── config.yaml              本地实配（含密码，不进仓库）
 ├── README.md                    总览：为什么这么设计、实测数据
-├── docs/                        本目录：api / operations / development / structure / data-model
+├── docs/                        本目录：api / operations / development / structure / data-model / design
 ├── migrations/                  建表脚本，按序号执行；新增要手动应用
 ├── eval/cases/                  评估用例，每个目录一个独立模块 + problem.txt
 ├── .github/workflows/ci.yml     windows-latest：gofmt → build → vet → test
